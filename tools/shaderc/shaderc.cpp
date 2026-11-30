@@ -838,6 +838,33 @@ namespace bgfx
 		return bx::StringView(ptr, len);
 	}
 
+	bool hasUncommentedIdentifier(bool _keepComments, const bx::StringView& _source, const bx::StringView& _identifier)
+	{
+		if (!_keepComments)
+		{
+			return !bx::findIdentifierMatch(_source, _identifier).isEmpty();
+		}
+
+		bx::StringView remaining = _source;
+		for (;;)
+		{
+			const bx::StringView match = strFindUncommented(true, remaining, _identifier);
+			if (match.isEmpty())
+			{
+				return false;
+			}
+
+			const char before = match.getPtr() == _source.getPtr() ? ' ' : match.getPtr()[-1];
+			const char after  = match.getTerm() == _source.getTerm() ? ' ' : *match.getTerm();
+			if (!bx::isAlphaNum(before) && '_' != before && !bx::isAlphaNum(after) && '_' != after)
+			{
+				return true;
+			}
+
+			remaining = bx::StringView(match.getTerm(), _source.getTerm() );
+		}
+	}
+
 	void printCode(const char* _code, int32_t _line, int32_t _start, int32_t _end, int32_t _column)
 	{
 		bx::printf("Code:\n---\n");
@@ -2247,6 +2274,8 @@ namespace bgfx
 						const bool hasInstanceId = !strFindUncommented(_options.keepComments, input, "gl_InstanceID").isEmpty();
 						const bool hasViewportId = !strFindUncommented(_options.keepComments, input, "gl_ViewportIndex").isEmpty();
 						const bool hasLayerId    = !strFindUncommented(_options.keepComments, input, "gl_Layer").isEmpty();
+						const bool hasPointSize  = ShadingLang::SpirV == profile->lang
+							&& hasUncommentedIdentifier(_options.keepComments, input, "gl_PointSize");
 
 						bx::StringView brace = strFindUncommented(_options.keepComments, bx::StringView(entry.getPtr(), shader.getTerm() ), "{");
 						if (!brace.isEmpty() )
@@ -2264,6 +2293,14 @@ namespace bgfx
 							"\tvec4 gl_Position : SV_POSITION;\n"
 							"#define gl_Position _varying_.gl_Position\n"
 							);
+
+						if (hasPointSize)
+						{
+							preprocessor.writef(
+								"\t[[vk::builtin(\"PointSize\")]] float gl_PointSize : PSIZE;\n"
+								"#define gl_PointSize _varying_.gl_PointSize\n"
+								);
+						}
 
 						for (InOut::const_iterator it = shaderOutputs.begin(), itEnd = shaderOutputs.end(); it != itEnd; ++it)
 						{
