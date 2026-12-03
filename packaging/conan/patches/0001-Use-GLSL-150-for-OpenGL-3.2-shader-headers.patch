@@ -1,0 +1,28 @@
+From 46716128d7fcb2f16b9a79e72979fa8bd710d500 Mon Sep 17 00:00:00 2001
+From: pengwushao <pengwushao>
+Date: Thu, 3 Dec 2026 10:58:46 +0800
+Subject: [PATCH] Use GLSL 150 for OpenGL 3.2+ shader headers
+
+---
+ src/renderer_gl.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+index e8a3a23e..e347cb88 100644
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -7428,6 +7428,11 @@ namespace bgfx { namespace gl
+ 							, m_type == GL_FRAGMENT_SHADER ? "mediump" : "highp"
+ 							);
+ 					}
++					else if (BX_ENABLED(BGFX_CONFIG_RENDERER_OPENGL >= 32) )
++					{
++						// RenderDoc replay needs a GLSL version with profile support.
++						bx::write(&writer, "#version 150\n", &err);
++					}
+ 					else
+ 					{
+ 						bx::write(&writer, "#version 140\n", &err);
+-- 
+2.52.0.windows.1
+

@@ -1,0 +1,6 @@
+# Preserve the bytes of the validated recipe and lock in every checkout.
+/conanfile.py -text whitespace=cr-at-eol,-blank-at-eof
+/source-lock.json -text whitespace=cr-at-eol
+# Patch context and format-patch signatures contain literal whitespace.
+/patches/*.patch -text -whitespace
+/stage.py eol=lf

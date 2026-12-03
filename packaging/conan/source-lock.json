@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "dependencies": {
+    "bgfx": {
+      "repository": "https://github.com/hajimeru/bgfx",
+      "commit": "1820f47383872bd2831a815254ba67745e62d857",
+      "directoryName": "bgfx-1820f47383872bd2831a815254ba67745e62d857"
+    },
+    "bx": {
+      "repository": "https://github.com/hajimeru/bx",
+      "commit": "3bfe1a5623646b01e4276831232ed6444549fa2c",
+      "directoryName": "bx-3bfe1a5623646b01e4276831232ed6444549fa2c"
+    },
+    "bimg": {
+      "repository": "https://github.com/bkaradzic/bimg",
+      "commit": "371d90098b1fd017cd00205979d5ef74b8c3ed62",
+      "directoryName": "bimg-371d90098b1fd017cd00205979d5ef74b8c3ed62"
+    },
+    "bgfx.cmake": {
+      "repository": "https://github.com/hajimeru/bgfx.cmake",
+      "commit": "1327b7f53e2411bff1b5c254a1ae380079a31f47",
+      "directoryName": "bgfx.cmake-1327b7f53e2411bff1b5c254a1ae380079a31f47"
+    }
+  },
+  "openGLMinimumBuild": 33,
+  "bgfxApiVersion": 154,
+  "shaders": {
+    "tools": [
+      "shaderc"
+    ],
+    "profiles": {
+      "OpenGL": "150",
+      "Direct3D11": "s_5_0",
+      "Vulkan": "spirv"
+    }
+  },
+  "patches": [
+    {
+      "description": "OpenGL GLSL 150 shader header",
+      "dependency": "bgfx",
+      "commit": "46716128d7fcb2f16b9a79e72979fa8bd710d500"
+    },
+    {
+      "description": "Vulkan vertex shader gl_PointSize",
+      "dependency": "bgfx",
+      "commit": "c29978fb7db5ebc144e2ce515e6088385f89ef99",
+      "application": "Backport to equivalent vertex output declaration in API 154, preserving all nine added lines"
+    }
+  ]
+}

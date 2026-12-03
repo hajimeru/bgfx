@@ -1,0 +1,30 @@
+From c29978fb7db5ebc144e2ce515e6088385f89ef99 Mon Sep 17 00:00:00 2001
+From: hajimeru <34927845+hajimeru@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:06:40 +0800
+Subject: [PATCH] shaderc: support gl_PointSize in Vulkan vertex shaders
+
+Backported to the locked BGFX API 154 source.
+
+---
+ tools/shaderc/shaderc.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/tools/shaderc/shaderc.cpp b/tools/shaderc/shaderc.cpp
+--- a/tools/shaderc/shaderc.cpp
++++ b/tools/shaderc/shaderc.cpp
+@@ -2274,6 +2274,15 @@
+ 							"#define gl_Position _varying_.gl_Position\n"
+ 							);
+ 
++						if (ShadingLang::SpirV == profile->lang
++						&&  !bx::findIdentifierMatch(input, "gl_PointSize").isEmpty() )
++						{
++							preprocessor.writef(
++								"\t[[vk::builtin(\"PointSize\")]] float gl_PointSize : PSIZE;\n"
++								"#define gl_PointSize _varying_.gl_PointSize\n"
++								);
++						}
++
+ 						for (InOut::const_iterator it = shaderOutputs.begin(), itEnd = shaderOutputs.end(); it != itEnd; ++it)
+ 						{
+ 							VaryingMap::const_iterator varyingIt = varyingMap.find(*it);
