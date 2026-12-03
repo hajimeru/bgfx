@@ -7428,6 +7428,11 @@ namespace bgfx { namespace gl
 							, m_type == GL_FRAGMENT_SHADER ? "mediump" : "highp"
 							);
 					}
+					else if (BX_ENABLED(BGFX_CONFIG_RENDERER_OPENGL >= 32) )
+					{
+						// RenderDoc replay needs a GLSL version with profile support.
+						bx::write(&writer, "#version 150\n", &err);
+					}
 					else
 					{
 						bx::write(&writer, "#version 140\n", &err);
