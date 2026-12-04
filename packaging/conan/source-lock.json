@@ -45,6 +45,11 @@
       "dependency": "bgfx",
       "commit": "c29978fb7db5ebc144e2ce515e6088385f89ef99",
       "application": "Backport to equivalent vertex output declaration in API 154, preserving all nine added lines"
+    },
+    {
+      "description": "Keep OpenGL VAOs within their active context",
+      "dependency": "bgfx",
+      "commit": "dd57882e5e73f78e6f3ff4ea56c41983ba1bedb9"
     }
   ]
 }
