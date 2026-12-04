@@ -107,12 +107,17 @@ int main(int argc, char** argv)
         bgfx::destroy(target);
         bgfx::frame();
     }
-    else if (std::strcmp(mode, "msaa") == 0)
+    else if (std::strncmp(mode, "msaa", 4) == 0)
     {
         phase("msaa-main-then-window");
         bgfx::reset(16, 16, BGFX_RESET_MSAA_X4);
         touch(0, defaultFb, 16);
-        touch(1, windowFb, 64);
+        if (!control)
+        {
+            touch(1, windowFb, 64, 0xe04010ff);
+            bgfx::requestScreenShot(windowFb, "msaa-window-shot");
+        }
+        bgfx::requestScreenShot(defaultFb, "msaa-main-shot");
         bgfx::frame();
     }
     else if (std::strncmp(mode, "timer", 5) == 0)

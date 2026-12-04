@@ -4067,7 +4067,23 @@ namespace bgfx { namespace gl
 			{
 				FrameBufferGL& frameBuffer = m_frameBuffers[m_fbh.idx];
 				frameBuffer.resolve();
+#if BGFX_USE_EGL
+				if (0 != frameBuffer.m_fbo[1])
+				{
+					GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_currentFbo) );
+				}
+#endif
 				m_rtMsaa = false;
+			}
+		}
+
+		void discardFrameBuffer()
+		{
+			if (isValid(m_fbh)
+			&&  BGFX_CLEAR_NONE != m_fbDiscard)
+			{
+				m_frameBuffers[m_fbh.idx].discard(m_fbDiscard);
+				m_fbDiscard = BGFX_CLEAR_NONE;
 			}
 		}
 
@@ -4110,16 +4126,9 @@ namespace bgfx { namespace gl
 		{
 			resolveFrameBuffer(_fbh);
 
-			if (isValid(m_fbh)
-			&&  m_fbh.idx != _fbh.idx)
+			if (m_fbh.idx != _fbh.idx)
 			{
-				FrameBufferGL& frameBuffer = m_frameBuffers[m_fbh.idx];
-
-				if (BGFX_CLEAR_NONE != m_fbDiscard)
-				{
-					frameBuffer.discard(m_fbDiscard);
-					m_fbDiscard = BGFX_CLEAR_NONE;
-				}
+				discardFrameBuffer();
 			}
 
 			destroyVertexArray();
@@ -8057,6 +8066,31 @@ namespace bgfx { namespace gl
 
 	void FrameBufferGL::discard(uint16_t _flags)
 	{
+#if BGFX_USE_EGL
+		if (NULL != m_swapChain)
+		{
+			GLenum attachments[3];
+			GLsizei count = 0;
+			if (0 != (_flags & BGFX_CLEAR_DISCARD_COLOR_0) )
+			{
+				attachments[count++] = GL_COLOR;
+			}
+			if (0 != (_flags & BGFX_CLEAR_DISCARD_DEPTH) )
+			{
+				attachments[count++] = GL_DEPTH;
+			}
+			if (0 != (_flags & BGFX_CLEAR_DISCARD_STENCIL) )
+			{
+				attachments[count++] = GL_STENCIL;
+			}
+			if (0 != count)
+			{
+				GL_CHECK(glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments) );
+			}
+			return;
+		}
+#endif
+
 		GLenum buffers[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS+2];
 		uint32_t idx = 0;
 
@@ -8505,6 +8539,9 @@ namespace bgfx { namespace gl
 
 		if (0 == (_render->m_debug&BGFX_DEBUG_IFH) )
 		{
+#if BGFX_USE_EGL
+			m_currentFbo = m_msaaBackBufferFbo;
+#endif
 			GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_msaaBackBufferFbo) );
 
 			viewState.m_rect = _render->m_view[0].m_rect;
@@ -8591,6 +8628,9 @@ namespace bgfx { namespace gl
 
 					Clear& clear = _render->m_view[view].m_clear;
 					discardFlags = clear.m_flags & BGFX_CLEAR_DISCARD_MASK;
+#if BGFX_USE_EGL
+					m_fbDiscard = discardFlags;
+#endif
 
 					if (BGFX_CLEAR_NONE != (clear.m_flags & BGFX_CLEAR_MASK) )
 					{
@@ -9577,8 +9617,15 @@ namespace bgfx { namespace gl
 			}
 
 			submitBlit(bs, BGFX_CONFIG_MAX_VIEWS);
-
+#if BGFX_USE_EGL
+			resolveFrameBuffer(BGFX_INVALID_HANDLE);
+			discardFrameBuffer();
+			m_fbh = BGFX_INVALID_HANDLE;
+			m_fbDiscard = BGFX_CLEAR_NONE;
+			m_rtMsaa = false;
+#else
 			blitMsaaFbo();
+#endif
 
 			if (0 < _render->m_numRenderItems)
 			{
@@ -9587,14 +9634,17 @@ namespace bgfx { namespace gl
 					GL_CHECK(glFlush() );
 				}
 
+#if !BGFX_USE_EGL
 				captureElapsed = -bx::getHPCounter();
 				capture();
 				captureElapsed += bx::getHPCounter();
+#endif
 
 				profiler.end();
 			}
 
-			if (m_srgbWriteControlSupport)
+			if (m_srgbWriteControlSupport
+			&& (!BX_ENABLED(BGFX_USE_EGL) || eglWindowView) )
 			{
 				// switch state back to default for cases when the on-screen draw is done externally
 				GL_CHECK(glDisable(GL_FRAMEBUFFER_SRGB) );
@@ -9604,6 +9654,25 @@ namespace bgfx { namespace gl
 		BGFX_GL_PROFILER_END();
 
 		restoreDefaultContext();
+#if BGFX_USE_EGL
+		if (0 == (_render->m_debug & BGFX_DEBUG_IFH) )
+		{
+			// The main MSAA FBO belongs to the main context, even when a window drew last.
+			blitMsaaFbo();
+			m_currentFbo = m_backBufferFbo;
+			GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_currentFbo) );
+			if (0 < _render->m_numRenderItems)
+			{
+				captureElapsed = -bx::getHPCounter();
+				capture();
+				captureElapsed += bx::getHPCounter();
+			}
+			if (m_srgbWriteControlSupport)
+			{
+				GL_CHECK(glDisable(GL_FRAMEBUFFER_SRGB) );
+			}
+		}
+#endif
 		int64_t timeEnd = bx::getHPCounter();
 		int64_t frameTime = timeEnd - timeBegin;
 
