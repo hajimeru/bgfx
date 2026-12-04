@@ -19,6 +19,7 @@ PATCHES = (
     "0006-Isolate-EGL-faults-and-report-recoverable-output-failures.patch",
     "0007-Protect-EGL-transfer-query-and-framebuffer-recovery-boundaries.patch",
     "0008-Reject-failed-EGL-transfers-and-stale-render-targets.patch",
+    "0009-Prefix-and-escape-BGFX-fallback-runtime-output.patch",
 )
 
 

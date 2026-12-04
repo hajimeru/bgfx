@@ -80,6 +80,11 @@
       "description": "Reject failed EGL transfers and stale render targets",
       "dependency": "bgfx",
       "commit": "4a632949f5e247e0d64751854090a2ff809fa737"
+    },
+    {
+      "description": "Prefix and escape BGFX fallback runtime output",
+      "dependency": "bgfx",
+      "commit": "491c4b8c239dd176da19bf59a112be07d3172f34"
     }
   ]
 }
