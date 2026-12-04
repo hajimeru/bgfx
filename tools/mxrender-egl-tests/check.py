@@ -55,6 +55,15 @@ for case in cases:
             "pixel": {path.name: tga_center(path) for path in directory.glob("*.tga")
                       if path.stat().st_size > 18},
         }, indent=2) + "\n")
+        if case in ("fallback-log", "fallback-fatal"):
+            fatal = case == "fallback-fatal"
+            assert (result.returncode != 0) == fatal
+            lines = log.splitlines()
+            assert len(lines) == 1 and lines[0].count("[MXR_BGFX]") == 1
+            assert lines[0].startswith("[MXR_BGFX] event=" + ("fatal" if fatal else "bgfx_fallback"))
+            assert "100% {raw}" in lines[0] and r"\r\nsecond line" in lines[0]
+            print(f"PASS {case}")
+            continue
         if case == "fault-init":
             assert result.returncode == 0 and "CHECK failed init returned to caller" in log, "init did not return safely"
             assert "EGL GL fault" in log and "action=reject-initialization" in log

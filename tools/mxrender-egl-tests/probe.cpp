@@ -36,10 +36,27 @@ static void notice(const bgfx::OpenGLFault& fault, void*)
 }
 #endif
 
+namespace bgfx
+{
+void trace(const char*, uint16_t, const char*, ...);
+void fatal(const char*, uint16_t, Fatal::Enum, const char*, ...);
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 2) return 2;
     const char* mode = argv[1];
+    if (0 == std::strcmp(mode, "fallback-log"))
+    {
+        bgfx::trace(__FILE__, __LINE__, "before callback: %s", "100% {raw} [MXR_BGFX]\r\nsecond line");
+        return 0;
+    }
+    if (0 == std::strcmp(mode, "fallback-fatal"))
+    {
+        bgfx::fatal(__FILE__, __LINE__, bgfx::Fatal::UnableToInitialize, "early fatal: %s", "100% {raw}\r\nsecond line");
+        return 30;
+    }
+
     XInitThreads();
     Display* display = XOpenDisplay(nullptr);
     if (!display) return 3;
