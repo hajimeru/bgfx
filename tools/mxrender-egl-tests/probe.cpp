@@ -155,6 +155,7 @@ int main(int argc, char** argv)
         auto mark = reinterpret_cast<void (*)(uintptr_t, int)>(dlsym(RTLD_DEFAULT, "mxrEglTestFrame"));
         if (mark == nullptr) return 22;
         const bool testDraw = 0 == std::strncmp(mode, "fault-draw", 10);
+        const bool testDownload = 0 == std::strcmp(mode, "fault-download");
         const bool testResource = 0 == std::strcmp(mode, "fault-pre");
         const bool testDestroy = 0 == std::strcmp(mode, "fault-post");
         const bool testRtt = 0 == std::strcmp(mode, "fault-rtt");
@@ -213,7 +214,7 @@ int main(int argc, char** argv)
             touch(0, offscreen, 16);
             bgfx::frame();
         }
-        if (testResource || testCopy)
+        if (testResource || testCopy || testDownload)
         {
             staging = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
                                             BGFX_TEXTURE_READ_BACK | BGFX_TEXTURE_BLIT_DST);
@@ -233,6 +234,8 @@ int main(int argc, char** argv)
                 touch(0, offscreen, 16);
                 bgfx::readTexture(staging, pixels);
             }
+            if (testDownload && frame == 1)
+                bgfx::readTexture(staging, pixels);
             if (testCopy)
             {
                 if (!testRtt || frame != 2) touch(0, offscreen, 16, 0x1010e0ff);

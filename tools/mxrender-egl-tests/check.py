@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import re
@@ -42,6 +43,15 @@ for case in cases:
         )
         log = result.stdout.decode(errors="replace")
         (directory / "probe.log").write_text(log)
+        last_present = {}
+        for frame, window in re.findall(r"FAULT present frame=(\d+) window=(\d+)", log):
+            last_present[window] = int(frame)
+        result_path = directory / "result.json"
+        result_path.write_text(json.dumps({
+            "exit": result.returncode, "lastPresent": last_present,
+            "pixel": {path.name: tga_center(path) for path in directory.glob("*.tga")
+                      if path.stat().st_size > 18},
+        }, indent=2) + "\n")
         if case == "fault-init":
             assert result.returncode == 0 and "CHECK failed init returned to caller" in log, "init did not return safely"
             assert "EGL GL fault" in log and "action=reject-initialization" in log
@@ -73,6 +83,13 @@ for case in cases:
                 assert "action=retire-device" in data
                 assert "CHECK device-lost fallback is Noop" in data
                 assert not re.search(r"FAULT present frame=[2-4] window=", data)
+            elif case == "fault-download":
+                assert "FAULT injected operation=download" in data
+                assert "operation=glGetTexImage" in data and "action=discard-readback" in data
+                assert re.search(r"NOTICE .*readback=0x[0-9a-f]+", data)
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
             elif case == "fault-rtt":
                 assert "FAULT injected operation=rtt" in data
                 assert "action=skip-dependent-blit" in data

@@ -19,6 +19,7 @@ static PFNGLBINDFRAMEBUFFERPROC bind_framebuffer;
 static PFNGLDRAWARRAYSPROC draw_arrays;
 static PFNGLDRAWARRAYSINSTANCEDPROC draw_arrays_instanced;
 static PFNGLREADPIXELSPROC read_pixels;
+static PFNGLGETTEXIMAGEPROC get_tex_image;
 static PFNGLBLITFRAMEBUFFERPROC blit_framebuffer;
 static PFNGLGENFRAMEBUFFERSPROC gen_framebuffers;
 static PFNGLDELETEFRAMEBUFFERSPROC delete_framebuffers;
@@ -134,6 +135,11 @@ static void fault_read(GLint x, GLint y, GLsizei width, GLsizei height, GLenum f
     if (!inject("read", 1)) read_pixels(x, y, width, height, format, type, data);
 }
 
+static void fault_download(GLenum target, GLint level, GLenum format, GLenum type, void* data)
+{
+    if (!inject("download", 0)) get_tex_image(target, level, format, type, data);
+}
+
 static void fault_resolve(GLint x0, GLint y0, GLint x1, GLint y1,
                           GLint u0, GLint v0, GLint u1, GLint v1, GLbitfield mask, GLenum filter)
 {
@@ -206,6 +212,7 @@ void* dlsym(void* handle, const char* name)
     WRAP("glDrawArrays", draw_arrays, fault_draw)
     WRAP("glDrawArraysInstanced", draw_arrays_instanced, fault_draw_instanced)
     WRAP("glReadPixels", read_pixels, fault_read)
+    WRAP("glGetTexImage", get_tex_image, fault_download)
     WRAP("glBlitFramebuffer", blit_framebuffer, fault_resolve)
     WRAP("glGenFramebuffers", gen_framebuffers, fault_gen)
     WRAP("glDeleteFramebuffers", delete_framebuffers, fault_delete)
