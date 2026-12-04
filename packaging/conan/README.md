@@ -7,6 +7,18 @@ The [source lock](source-lock.json) pins BGFX, bimg, bx, and bgfx.cmake. The
 window views retain CPU profiling. GPU queries continue on the main context,
 and window draws proceed when a GPU query is unavailable.
 
+On Linux EGL the renderer reports recoverable OpenGL output failures and skips
+affected output. Use BGFX_EGL_GL_STRICT=1 for fail-fast developer and CI runs.
+Set BGFX_EGL_GL_PRECHECK_VIEW or BGFX_EGL_GL_PRECHECK_WINDOW to a BGFX
+view or framebuffer index for pre-call error checks and driver debug output
+in matching views. Setting both selects their intersection. The EGL regression harness takes the installation
+prefix to test.
+
+```sh
+tools/mxrender-egl-tests/run.sh /path/to/installed/bgfx
+tools/mxrender-egl-tests/run.sh /path/to/installed/bgfx --recovery
+```
+
 Use Git, Python 3.12 or newer, Conan 2, and CMake. Use a Conan host profile
 that matches the compiler and architecture of your MxRender build. From the
 fork root, stage the recipe into a new directory.

@@ -16,6 +16,9 @@ PATCHES = (
     "0003-Keep-EGL-window-queries-out-of-main-context-pools.patch",
     "0004-Keep-EGL-framebuffers-in-their-owning-context.patch",
     "0005-Resolve-before-trailing-EGL-blits-and-clear-clipped-query-results.patch",
+    "0006-Isolate-EGL-faults-and-report-recoverable-output-failures.patch",
+    "0007-Protect-EGL-transfer-query-and-framebuffer-recovery-boundaries.patch",
+    "0008-Reject-failed-EGL-transfers-and-stale-render-targets.patch",
 )
 
 

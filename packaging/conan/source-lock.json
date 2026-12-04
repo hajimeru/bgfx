@@ -65,6 +65,21 @@
       "description": "Resolve the last EGL target before trailing blits and clear clipped window query results",
       "dependency": "bgfx",
       "commit": "c43157fe5a188ef0e5ce0f8ba3c2416af89f9e2b"
+    },
+    {
+      "description": "Isolate recoverable EGL and OpenGL output faults and report their disposition",
+      "dependency": "bgfx",
+      "commit": "2cf61b6f1a91c32b5bb274561f1d80734411ea69"
+    },
+    {
+      "description": "Protect EGL transfer, query and framebuffer recovery boundaries",
+      "dependency": "bgfx",
+      "commit": "00a6a1d79752c5de11f574bd9e71ae2afa54b005"
+    },
+    {
+      "description": "Reject failed EGL transfers and stale render targets",
+      "dependency": "bgfx",
+      "commit": "4a632949f5e247e0d64751854090a2ff809fa737"
     }
   ]
 }
