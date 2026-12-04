@@ -6,8 +6,8 @@ import sys
 
 output = Path(sys.argv[1])
 cases = sys.argv[2:] or [
-    "timer", "timer-control", "occlusion", "occlusion-control", "resize",
-    "resize-control", "resize-flip-after", "screenshot", "screenshot-control", "msaa",
+    "timer", "timer-control", "occlusion", "occlusion-control", "occlusion-reuse", "resize",
+    "resize-control", "resize-flip-after", "screenshot", "screenshot-control", "msaa", "last-msaa-blit",
 ]
 if "msaa" in cases:
     cases = ["msaa-control", *[case for case in cases if case != "msaa-control"]]
@@ -24,7 +24,7 @@ for case in cases:
     directory = output / case
     directory.mkdir()
     env = dict(os.environ)
-    if case.startswith(("resize", "screenshot", "msaa")):
+    if case.startswith(("resize", "screenshot", "msaa", "last-msaa-blit")):
         env["LD_PRELOAD"] = str(output / "trace.so")
     try:
         result = subprocess.run(
@@ -36,7 +36,7 @@ for case in cases:
         assert "CHECK main" in log, "failed to initialize OpenGL/EGL"
         data = log.split("CHECK main", 1)[1]
         assert result.returncode == 0, next(
-            (line for line in data.splitlines() if "BGFX FATAL" in line),
+            (line for line in data.splitlines() if "BGFX FATAL" in line or line.startswith(("CHECK resolved pixel", "CHECK conditional draws"))),
             f"process exited {result.returncode}",
         )
         assert "CHECK finished" in data

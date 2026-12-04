@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "vs_clear.bin.h"
 #include "fs_clear1.bin.h"
@@ -120,6 +121,33 @@ int main(int argc, char** argv)
         bgfx::requestScreenShot(defaultFb, "msaa-main-shot");
         bgfx::frame();
     }
+    else if (std::strcmp(mode, "last-msaa-blit") == 0)
+    {
+        constexpr auto imageFormat = bgfx::TextureFormat::RGBA8;
+        constexpr uint16_t size = 16;
+        const auto source = bgfx::createTexture2D(size, size, false, 1, imageFormat, BGFX_TEXTURE_RT_MSAA_X4);
+        const auto destination = bgfx::createTexture2D(size, size, false, 1, imageFormat,
+                                                       BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK);
+        const auto target = bgfx::createFrameBuffer(1, &source, true);
+        if (!bgfx::isValid(target) || !bgfx::isValid(destination)) return 19;
+        uint8_t image[size * size * 4] = {};
+        touch(0, target, size);
+        bgfx::blit(1, destination, 0, 0, source);
+        const auto ready = bgfx::readTexture(destination, image);
+        for (int i = 0; i < 12; ++i)
+        {
+            if (bgfx::frame() >= ready) break;
+        }
+        const uint8_t* pixel = image + ((size / 2) * size + size / 2) * 4;
+        if (pixel[0] != 48 || pixel[1] != 192 || pixel[2] != 64)
+        {
+            std::fprintf(stderr, "CHECK resolved pixel %u,%u,%u\n", pixel[0], pixel[1], pixel[2]);
+            return 20;
+        }
+        bgfx::setViewFrameBuffer(0, defaultFb);
+        bgfx::destroy(target);
+        bgfx::destroy(destination);
+    }
     else if (std::strncmp(mode, "timer", 5) == 0)
     {
         phase("timer-query");
@@ -156,20 +184,65 @@ int main(int argc, char** argv)
         const auto program = bgfx::createProgram(vs, fs, true);
         const auto query = bgfx::createOcclusionQuery();
         if (!bgfx::isValid(program) || !bgfx::isValid(query)) return 9;
-        phase("occlusion-query");
-        bgfx::setViewFrameBuffer(0, queryTarget);
-        bgfx::setViewRect(0, 0, 0, querySize, querySize);
-        bgfx::setVertexBuffer(0, buffer);
-        bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
-        bgfx::submit(0, program, query);
-        bgfx::frame();
-        for (int frame = 0; frame < 6; ++frame)
+        const auto submitQuery = [&](bgfx::FrameBufferHandle target, uint16_t size, bool clipped = false)
         {
-            touch(0, defaultFb, 16);
+            bgfx::setViewFrameBuffer(0, target);
+            bgfx::setViewRect(0, 0, 0, size, size);
+            bgfx::setVertexBuffer(0, buffer);
+            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+            if (clipped) bgfx::setScissor(size + 1, size + 1, 1, 1);
+            bgfx::submit(0, program, query);
             bgfx::frame();
+        };
+        const auto waitForResult = [&]()
+        {
+            for (int frame = 0; frame < 32; ++frame)
+            {
+                touch(0, defaultFb, 16);
+                bgfx::frame();
+                if (bgfx::getResult(query) != bgfx::OcclusionQueryResult::NoResult) return true;
+            }
+            return false;
+        };
+
+        phase("occlusion-query");
+        const bool testReuse = std::strcmp(mode, "occlusion-reuse") == 0;
+        if (testReuse)
+        {
+            submitQuery(defaultFb, 16);
+            if (!waitForResult()) return 15;
         }
-        const auto result = bgfx::getResult(query);
-        if (control == (result == bgfx::OcclusionQueryResult::NoResult)) return 15;
+
+        submitQuery(queryTarget, querySize);
+        if (control != waitForResult()) return 16;
+
+        if (testReuse)
+        {
+            for (int frame = 0; frame < 4; ++frame)
+            {
+                bgfx::setViewFrameBuffer(0, windowFb);
+                bgfx::setViewRect(0, 0, 0, 64, 64);
+                for (bool visible : {false, true})
+                {
+                    bgfx::setCondition(query, visible);
+                    bgfx::setVertexBuffer(0, buffer);
+                    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+                    bgfx::submit(0, program);
+                }
+                bgfx::frame();
+            }
+            const auto triangles = bgfx::getStats()->numPrims[bgfx::Topology::TriList];
+            if (triangles != 2)
+            {
+                std::fprintf(stderr, "CHECK conditional draws rendered %u triangles, expected 2\n", triangles);
+                return 17;
+            }
+
+            submitQuery(defaultFb, 16);
+            if (!waitForResult()) return 18;
+            submitQuery(windowFb, 64, true);
+            if (waitForResult()) return 21;
+        }
         bgfx::destroy(query);
         bgfx::destroy(buffer);
         bgfx::destroy(program);
