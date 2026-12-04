@@ -1254,11 +1254,12 @@ namespace bgfx { namespace gl
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 	void recordEglGlState(const char* _operation, void* _actual, void* _expected, uint32_t _object);
 	bool allowEglGlCall();
+	bool prepareEglGlCall(const char* _file, uint16_t _line, const char* _call);
 	void checkEglGlCall(const char* _file, uint16_t _line, const char* _call);
 	bool checkEglQueryCall(const char* _file, uint16_t _line, const char* _call);
 #	define GL_CHECK(_call)                                                     \
 		BX_MACRO_BLOCK_BEGIN                                                  \
-			if (allowEglGlCall() )                                             \
+			if (prepareEglGlCall(__FILE__, uint16_t(__LINE__), #_call) )                                             \
 			{                                                                  \
 				_call;                                                        \
 				checkEglGlCall(__FILE__, uint16_t(__LINE__), #_call);            \
@@ -1600,6 +1601,7 @@ namespace bgfx { namespace gl
 		bool     m_needPresent;
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 		bool     m_eglFrameFailed = false;
+		bool     m_eglDebugCallback = false;
 		uint32_t m_eglResourceFault = 0;
 		uint32_t m_eglLastWindowFault = 0;
 		uint32_t m_eglLastPresentFault = 0;

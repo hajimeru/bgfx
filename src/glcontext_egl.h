@@ -62,6 +62,7 @@ namespace bgfx { namespace gl
 		void destroySwapChain(SwapChainGL*  _swapChain);
 		void swap(SwapChainGL* _swapChain = NULL);
 		void makeCurrent(SwapChainGL* _swapChain = NULL);
+		int32_t makeCurrentStatus(SwapChainGL* _swapChain = NULL);
 
 		void import();
 #if BX_PLATFORM_LINUX

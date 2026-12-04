@@ -61,13 +61,14 @@ for case in cases:
         if case.startswith("fault-"):
             a, b = re.search(r"FAULT windows A=(\d+) B=(\d+)", data).groups()
             first_frame = set(re.findall(r"FAULT present frame=1 window=(\d+)", data))
-            if case in ("fault-control", "fault-query", "fault-timer"):
+            if case in ("fault-control", "fault-query", "fault-timer", "fault-post"):
                 assert a in first_frame and b in first_frame
                 assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
                 if case != "fault-control":
                     assert "FAULT injected" in data and "EGL GL fault" in data
-                    assert "action=drop-query" in data
-            elif case == "fault-lost":
+                    expected_action = "action=retry-fbo-delete" if case == "fault-post" else "action=drop-query"
+                    assert expected_action in data
+            elif case.startswith("fault-lost"):
                 assert "FAULT injected operation=lost" in data
                 assert "action=retire-device" in data
                 assert "CHECK device-lost fallback is Noop" in data
@@ -91,9 +92,12 @@ for case in cases:
                         assert not re.search(rf"FAULT present frame=[2-4] window={a}", data)
                     else:
                         assert re.search(rf"FAULT present frame=[2-4] window={a}", data)
+                if case == "fault-pre":
+                    assert "action=discard-readback" in data
+                    assert re.search(r"NOTICE .*readback=0x[0-9a-f]+", data)
                 if case == "fault-pending":
                     assert "origin=pending phase=submit-entry" in data
-                if case not in ("fault-pre", "fault-pending", "fault-resolve", "fault-main"):
+                if case not in ("fault-pre", "fault-pending", "fault-resolve", "fault-main", "fault-compute"):
                     assert b in first_frame
                     assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
                 else:

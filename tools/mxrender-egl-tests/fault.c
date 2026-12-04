@@ -20,8 +20,10 @@ static PFNGLDRAWARRAYSINSTANCEDPROC draw_arrays_instanced;
 static PFNGLREADPIXELSPROC read_pixels;
 static PFNGLBLITFRAMEBUFFERPROC blit_framebuffer;
 static PFNGLGENFRAMEBUFFERSPROC gen_framebuffers;
+static PFNGLDELETEFRAMEBUFFERSPROC delete_framebuffers;
 static PFNGLQUERYCOUNTERPROC query_counter;
 static PFNGLBEGINQUERYPROC begin_query;
+static PFNGLDISPATCHCOMPUTEPROC dispatch_compute;
 static int inject(const char* operation, int window_required);
 
 static struct { EGLSurface surface; EGLNativeWindowType window; } surfaces[16];
@@ -151,6 +153,16 @@ static void fault_init(GLsizei count, GLuint* arrays)
     if (!inject("init", 0)) gen_vertex_arrays(count, arrays);
 }
 
+static void fault_delete(GLsizei count, const GLuint* names)
+{
+    if (!inject("post", 0)) delete_framebuffers(count, names);
+}
+
+static void fault_compute(GLuint x, GLuint y, GLuint z)
+{
+    if (!inject("compute", 0)) dispatch_compute(x, y, z);
+}
+
 void* dlsym(void* handle, const char* name)
 {
     if (!real_dlsym)
@@ -169,8 +181,10 @@ void* dlsym(void* handle, const char* name)
     WRAP("glReadPixels", read_pixels, fault_read)
     WRAP("glBlitFramebuffer", blit_framebuffer, fault_resolve)
     WRAP("glGenFramebuffers", gen_framebuffers, fault_gen)
+    WRAP("glDeleteFramebuffers", delete_framebuffers, fault_delete)
     WRAP("glQueryCounter", query_counter, fault_timer)
     WRAP("glBeginQuery", begin_query, fault_query)
+    WRAP("glDispatchCompute", dispatch_compute, fault_compute)
 #undef WRAP
     return symbol;
 }

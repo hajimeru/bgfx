@@ -787,6 +787,12 @@ WL_EGL_IMPORT
 
 	void GlContext::makeCurrent(SwapChainGL* _swapChain)
 	{
+		const int32_t error = makeCurrentStatus(_swapChain);
+		BGFX_FATAL(EGL_SUCCESS == error, Fatal::UnableToInitialize, "eglMakeCurrent failed: 0x%x", error);
+	}
+
+	int32_t GlContext::makeCurrentStatus(SwapChainGL* _swapChain)
+	{
 		if (m_current != _swapChain)
 		{
 			EGLBoolean madeCurrent = EGL_TRUE;
@@ -799,20 +805,25 @@ WL_EGL_IMPORT
 				madeCurrent = eglMakeCurrent(m_display, m_surface, m_surface, m_context);
 			}
 
-			BGFX_FATAL(EGL_TRUE == madeCurrent, Fatal::UnableToInitialize, "eglMakeCurrent failed: 0x%x", eglGetError() );
+			if (EGL_TRUE != madeCurrent)
+			{
+				const EGLint error = eglGetError();
+				return EGL_SUCCESS != error ? error : EGL_BAD_CONTEXT;
+			}
+
 			m_current = _swapChain;
 #if BX_PLATFORM_LINUX
 			recordEglGlState("make-current", eglGetCurrentContext(), contextFor(_swapChain), 0);
 #endif
 
-			// eglSwapInterval is per-surface, so re-apply the cached interval every time a
-			// different surface becomes current. Without this, secondary swap chains keep
-			// their driver default (typically vsync ON) even after resize().
-			if (NULL != m_display)
+			// eglSwapInterval is per-surface and must follow the surface switch.
+			if (NULL != m_display && EGL_TRUE != eglSwapInterval(m_display, m_swapInterval) )
 			{
-				EGL_CHECK(eglSwapInterval(m_display, m_swapInterval) );
+				const EGLint error = eglGetError();
+				return EGL_SUCCESS != error ? error : EGL_BAD_SURFACE;
 			}
 		}
+		return EGL_SUCCESS;
 	}
 
 #if BX_PLATFORM_LINUX
@@ -823,7 +834,11 @@ WL_EGL_IMPORT
 	}
 	int32_t GlContext::swapStatus(SwapChainGL* _swapChain)
 	{
-		makeCurrent(_swapChain);
+		const int32_t bindError = makeCurrentStatus(_swapChain);
+		if (EGL_SUCCESS != bindError)
+		{
+			return bindError;
+		}
 		if (NULL == m_display)
 		{
 			return EGL_SUCCESS;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 
 #include "vs_clear.bin.h"
@@ -28,10 +29,10 @@ static void touch(bgfx::ViewId view, bgfx::FrameBufferHandle fb, uint16_t size, 
 #if defined(BGFX_HAS_OPENGL_FAULT_CALLBACK)
 static void notice(const bgfx::OpenGLFault& fault, void*)
 {
-    std::fprintf(stderr, "NOTICE action=%u id=%u frame=%u fb=%u window=%lu generation=%u shot=%s\n",
+    std::fprintf(stderr, "NOTICE action=%u id=%u frame=%u fb=%u window=%lu generation=%u shot=%s readback=%p\n",
                  unsigned(fault.action), fault.id, fault.frame, fault.framebuffer,
                  static_cast<unsigned long>(fault.nativeWindow), fault.windowGeneration,
-                 fault.screenshot ? fault.screenshot : "-");
+                 fault.screenshot ? fault.screenshot : "-", fault.readback);
 }
 #endif
 
@@ -155,7 +156,28 @@ int main(int argc, char** argv)
         if (mark == nullptr) return 22;
         const bool testDraw = 0 == std::strncmp(mode, "fault-draw", 10);
         const bool testResource = 0 == std::strcmp(mode, "fault-pre");
-        const bool testMain = 0 == std::strcmp(mode, "fault-main");
+        const bool testDestroy = 0 == std::strcmp(mode, "fault-post");
+        const bool loseMain = 0 == std::strcmp(mode, "fault-lost-main");
+        const bool testMain = 0 == std::strcmp(mode, "fault-main") || loseMain;
+        const bool testCompute = 0 == std::strcmp(mode, "fault-compute");
+        bgfx::ProgramHandle compute = BGFX_INVALID_HANDLE;
+        if (testCompute)
+        {
+            const char* shader = std::getenv("MXR_EGL_TEST_COMPUTE_SHADER");
+            if (!shader || !(bgfx::getCaps()->supported & BGFX_CAPS_COMPUTE)) return 26;
+            std::FILE* file = std::fopen(shader, "rb");
+            if (!file) return 27;
+            std::fseek(file, 0, SEEK_END);
+            const auto bytes = std::ftell(file);
+            std::rewind(file);
+            if (bytes <= 0) { std::fclose(file); return 27; }
+            const bgfx::Memory* memory = bgfx::alloc(static_cast<uint32_t>(bytes));
+            const auto read = std::fread(memory->data, 1, static_cast<size_t>(bytes), file);
+            std::fclose(file);
+            if (read != static_cast<size_t>(bytes)) return 27;
+            compute = bgfx::createProgram(bgfx::createShader(memory), true);
+            if (!bgfx::isValid(compute)) return 28;
+        }
         const bool testQuery = 0 == std::strcmp(mode, "fault-query");
         bgfx::OcclusionQueryHandle query = BGFX_INVALID_HANDLE;
         if (testQuery) query = bgfx::createOcclusionQuery();
@@ -172,9 +194,31 @@ int main(int argc, char** argv)
         bgfx::frame();
         bgfx::frame();
         bgfx::FrameBufferHandle offscreen = BGFX_INVALID_HANDLE;
+        bgfx::TextureHandle staging = BGFX_INVALID_HANDLE;
+        bgfx::TextureHandle image = BGFX_INVALID_HANDLE;
+        uint8_t pixels[16 * 16 * 4];
+        std::memset(pixels, 0x5a, sizeof(pixels));
+        if (testDestroy || testCompute)
+        {
+            offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
+            if (testCompute)
+            {
+                image = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
+                                              BGFX_TEXTURE_COMPUTE_WRITE);
+                if (!bgfx::isValid(image)) return 29;
+            }
+            touch(0, offscreen, 16);
+            bgfx::frame();
+        }
+        if (testResource)
+        {
+            staging = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
+                                            BGFX_TEXTURE_READ_BACK | BGFX_TEXTURE_BLIT_DST);
+            bgfx::frame();
+        }
         for (int frame = 1; frame <= 4; ++frame)
         {
-            mark(window, frame);
+            mark(loseMain ? anchor : window, frame);
             if (0 == std::strcmp(mode, "fault-resolve"))
             {
                 if (frame == 1) bgfx::reset(16, 16, BGFX_RESET_MSAA_X4 | BGFX_RESET_FLIP_AFTER_RENDER);
@@ -184,6 +228,7 @@ int main(int argc, char** argv)
             {
                 offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
                 touch(0, offscreen, 16);
+                bgfx::readTexture(staging, pixels);
             }
             touch(1, windowFb, 64);
             touch(2, secondFb, 64, 0xe04010ff);
@@ -203,6 +248,12 @@ int main(int argc, char** argv)
                 bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
                 bgfx::submit(0, program, query);
             }
+            if (testCompute)
+            {
+                touch(0, offscreen, 16);
+                bgfx::setImage(0, image, 0, bgfx::Access::Write, bgfx::TextureFormat::RGBA8);
+                bgfx::dispatch(0, compute, 1, 1, 1);
+            }
             if (testDraw)
             {
                 bgfx::setVertexBuffer(0, buffer);
@@ -211,11 +262,17 @@ int main(int argc, char** argv)
             }
             if (frame == 1)
             {
+                if (testDestroy)
+                {
+                    bgfx::setViewFrameBuffer(0, defaultFb);
+                    bgfx::destroy(offscreen);
+                    offscreen = BGFX_INVALID_HANDLE;
+                }
                 bgfx::requestScreenShot(windowFb, "fault-a");
                 bgfx::requestScreenShot(secondFb, "fault-b");
             }
             bgfx::frame();
-            if (frame == 1 && 0 == std::strcmp(mode, "fault-lost"))
+            if (frame == 1 && 0 == std::strncmp(mode, "fault-lost", 10))
             {
                 if (bgfx::getRendererType() != bgfx::RendererType::Noop) return 24;
                 std::fprintf(stderr, "CHECK device-lost fallback is Noop\n");
@@ -223,7 +280,14 @@ int main(int argc, char** argv)
         }
         mark(window, -1);
         if (bgfx::isValid(offscreen)) bgfx::destroy(offscreen);
+        if (bgfx::isValid(staging))
+        {
+            for (uint8_t value : pixels) if (value != 0x5a) return 25;
+            bgfx::destroy(staging);
+        }
         if (bgfx::isValid(query)) bgfx::destroy(query);
+        if (bgfx::isValid(compute)) bgfx::destroy(compute);
+        if (bgfx::isValid(image)) bgfx::destroy(image);
         bgfx::destroy(buffer);
         bgfx::destroy(program);
     }

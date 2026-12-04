@@ -2442,6 +2442,7 @@ namespace bgfx
 		FailScreenshot,
 		RetireDevice,
 		AttachWindow,
+		FailReadback,
 	};
 
 	struct OpenGLFault
@@ -2454,6 +2455,7 @@ namespace bgfx
 		uintptr_t nativeWindow;
 		uint32_t windowGeneration;
 		const char* screenshot; //!< A request identifier, valid for the duration of the callback.
+		const void* readback; //!< The destination address supplied to readTexture, when applicable.
 	};
 
 	using OpenGLFaultCallback = void (*)(const OpenGLFault&, void*);
