@@ -157,7 +157,9 @@ WL_EGL_IMPORT
 			, m_eglWindow(NULL)
 #	endif
 		{
-			EGLSurface defaultSurface = eglGetCurrentSurface(EGL_DRAW);
+			const EGLSurface previousDraw = eglGetCurrentSurface(EGL_DRAW);
+			const EGLSurface previousRead = eglGetCurrentSurface(EGL_READ);
+			const EGLContext previousContext = eglGetCurrentContext();
 
 			BX_UNUSED(_width, _height);
 
@@ -184,7 +186,7 @@ WL_EGL_IMPORT
 			m_context = eglCreateContext(m_display, _config, _context, s_contextAttrs);
 			BX_ASSERT(NULL != m_context, "Create swap chain failed: %x", eglGetError() );
 
-			makeCurrent();
+			BGFX_FATAL(EGL_TRUE == makeCurrent(), Fatal::UnableToInitialize, "Failed to bind EGL swap chain: 0x%x", eglGetError() );
 			GL_CHECK(glClearColor(0.0f, 0.0f, 0.0f, 0.0f) );
 			GL_CHECK(glClear(GL_COLOR_BUFFER_BIT) );
 			swapBuffers();
@@ -192,15 +194,15 @@ WL_EGL_IMPORT
 			GL_CHECK(glClear(GL_COLOR_BUFFER_BIT) );
 			swapBuffers();
 
-			EGL_CHECK(eglMakeCurrent(m_display, defaultSurface, defaultSurface, _context) );
+			BGFX_FATAL(EGL_TRUE == eglMakeCurrent(m_display, previousDraw, previousRead, previousContext)
+				, Fatal::UnableToInitialize
+				, "Failed to restore EGL context after creating a swap chain: 0x%x"
+				, eglGetError()
+				);
 		}
 
 		~SwapChainGL()
 		{
-			EGLSurface defaultSurface = eglGetCurrentSurface(EGL_DRAW);
-			EGLContext defaultContext = eglGetCurrentContext();
-
-			EGL_CHECK(eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) );
 			EGL_CHECK(eglDestroyContext(m_display, m_context) );
 			EGL_CHECK(eglDestroySurface(m_display, m_surface) );
 #	if BX_PLATFORM_LINUX
@@ -209,12 +211,11 @@ WL_EGL_IMPORT
 				wl_egl_window_destroy(m_eglWindow);
 			}
 #	endif
-			EGL_CHECK(eglMakeCurrent(m_display, defaultSurface, defaultSurface, defaultContext) );
 		}
 
-		void makeCurrent()
+		EGLBoolean makeCurrent()
 		{
-			EGL_CHECK(eglMakeCurrent(m_display, m_surface, m_surface, m_context) );
+			return eglMakeCurrent(m_display, m_surface, m_surface, m_context);
 		}
 
 		void swapBuffers()
@@ -741,6 +742,10 @@ WL_EGL_IMPORT
 
 	void GlContext::destroySwapChain(SwapChainGL* _swapChain)
 	{
+		if (m_current == _swapChain)
+		{
+			makeCurrent(NULL);
+		}
 		bx::deleteObject(g_allocator, _swapChain);
 	}
 
@@ -765,19 +770,18 @@ WL_EGL_IMPORT
 	{
 		if (m_current != _swapChain)
 		{
-			m_current = _swapChain;
+			EGLBoolean madeCurrent = EGL_TRUE;
+			if (NULL != _swapChain)
+			{
+				madeCurrent = _swapChain->makeCurrent();
+			}
+			else if (NULL != m_display)
+			{
+				madeCurrent = eglMakeCurrent(m_display, m_surface, m_surface, m_context);
+			}
 
-			if (NULL == _swapChain)
-			{
-				if (NULL != m_display)
-				{
-					EGL_CHECK(eglMakeCurrent(m_display, m_surface, m_surface, m_context) );
-				}
-			}
-			else
-			{
-				_swapChain->makeCurrent();
-			}
+			BGFX_FATAL(EGL_TRUE == madeCurrent, Fatal::UnableToInitialize, "eglMakeCurrent failed: 0x%x", eglGetError() );
+			m_current = _swapChain;
 
 			// eglSwapInterval is per-surface, so re-apply the cached interval every time a
 			// different surface becomes current. Without this, secondary swap chains keep

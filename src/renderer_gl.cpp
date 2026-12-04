@@ -3416,6 +3416,10 @@ namespace bgfx { namespace gl
 					}
 				}
 
+#if BGFX_USE_EGL
+				// The window swaps can leave a secondary context current.
+				m_glctx.makeCurrent(NULL);
+#endif
 				if (m_needPresent)
 				{
 					// Ensure the back buffer is bound as the source of the flip
@@ -3791,6 +3795,9 @@ namespace bgfx { namespace gl
 			}
 
 			m_glctx.makeCurrent(swapChain);
+#if BGFX_USE_EGL
+			GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, NULL != swapChain ? 0 : m_backBufferFbo) );
+#endif
 
 			uint32_t length = width*height*4;
 			uint8_t* data = (uint8_t*)bx::alloc(g_allocator, length);
@@ -3803,6 +3810,10 @@ namespace bgfx { namespace gl
 				, GL_UNSIGNED_BYTE
 				, data
 				) );
+
+#if BGFX_USE_EGL
+			m_glctx.makeCurrent(NULL);
+#endif
 
 			TextureFormat::Enum format = TextureFormat::BGRA8;
 
