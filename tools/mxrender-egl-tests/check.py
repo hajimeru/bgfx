@@ -55,6 +55,12 @@ for case in cases:
             "pixel": {path.name: tga_center(path) for path in directory.glob("*.tga")
                       if path.stat().st_size > 18},
         }, indent=2) + "\n")
+        if case == "fallback-large":
+            assert result.returncode == 0 and len(log.splitlines()) == 1
+            assert "large diagnostic " in log and "truncated=1" in log
+            assert log.count("[MXR_BGFX]") == 1
+            print(f"PASS {case}")
+            continue
         if case in ("fallback-log", "fallback-fatal"):
             fatal = case == "fallback-fatal"
             assert (result.returncode != 0) == fatal

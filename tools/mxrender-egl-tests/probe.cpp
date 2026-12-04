@@ -51,6 +51,13 @@ int main(int argc, char** argv)
         bgfx::trace(__FILE__, __LINE__, "before callback: %s", "100% {raw} [MXR_BGFX]\r\nsecond line");
         return 0;
     }
+    if (0 == std::strcmp(mode, "fallback-large"))
+    {
+        static char longText[40 * 1024];
+        std::memset(longText, 'x', sizeof(longText)-1);
+        bgfx::trace(__FILE__, __LINE__, "large diagnostic %s", longText);
+        return 0;
+    }
     if (0 == std::strcmp(mode, "fallback-fatal"))
     {
         bgfx::fatal(__FILE__, __LINE__, bgfx::Fatal::UnableToInitialize, "early fatal: %s", "100% {raw}\r\nsecond line");

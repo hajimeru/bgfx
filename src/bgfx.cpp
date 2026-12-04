@@ -153,40 +153,41 @@ namespace bgfx
 	};
 
 
-	static void writeFallbackLog(const char* _file, uint16_t _line, const char* _message, const char* _event)
+	static void writeFallbackLog(const char* _file, uint16_t _line, const char* _message,
+		int32_t _length, bool _truncated, const char* _event)
 	{
 		constexpr char prefix[] = "[MXR_BGFX]";
 		constexpr char faultPrefix[] = "EGL GL fault #";
 		char line[48*1024];
 		int32_t size = bx::snprintf(line, sizeof(line), "%s event=%s line=%u", prefix, _event, _line);
-		if (0 == bx::strCmp(_message, faultPrefix, sizeof(faultPrefix)-1) )
+		if (int32_t(sizeof(faultPrefix)-1) <= _length
+		&&  0 == bx::memCmp(_message, faultPrefix, sizeof(faultPrefix)-1) )
 		{
 			const char* first = _message + sizeof(faultPrefix)-1;
 			const char* end = first;
-			while (bx::isNumeric(*end) )
+			while (end < _message+_length && bx::isNumeric(*end) )
 			{
 				++end;
 			}
 			size += bx::snprintf(line+size, sizeof(line)-size, " fault=%.*s", int(end-first), first);
 		}
-		const auto appendField = [&](const char* _name, const char* _text)
+		const auto appendField = [&](const char* _name, const char* _text, int32_t _size)
 		{
 			size += bx::snprintf(line+size, sizeof(line)-size, " %s=\"", _name);
-			for (const char* cursor = _text; '\0' != *cursor && size+48 < int32_t(sizeof(line)); ++cursor)
+			const char* end = _text + _size;
+			const char* cursor = _text;
+			for (; cursor != end && size+48 < int32_t(sizeof(line)); ++cursor)
 			{
 				const char c = *cursor;
-				if (0 == bx::strCmp(cursor, prefix, sizeof(prefix)-1) )
+				if (end-cursor >= int32_t(sizeof(prefix)-1)
+				&&  0 == bx::memCmp(cursor, prefix, sizeof(prefix)-1) )
 				{
 					size += bx::snprintf(line+size, sizeof(line)-size, "\\x5b");
 				}
-				else if ('\r' == c || '\n' == c)
+				else if ('\r' == c || '\n' == c || '\0' == c)
 				{
-					if ('\0' == cursor[1] || ('\r' == c && '\n' == cursor[1] && '\0' == cursor[2]) )
-					{
-						break;
-					}
 					line[size++] = '\\';
-					line[size++] = '\r' == c ? 'r' : 'n';
+					line[size++] = '\r' == c ? 'r' : '\n' == c ? 'n' : '0';
 				}
 				else
 				{
@@ -197,11 +198,12 @@ namespace bgfx
 					line[size++] = c;
 				}
 			}
+			_truncated |= cursor != end;
 			line[size++] = '"';
 		};
-		appendField("source", _file);
-		appendField("message", _message);
-		if (size+48 >= int32_t(sizeof(line)) )
+		appendField("source", _file, bx::strLen(_file) );
+		appendField("message", _message, _length);
+		if (_truncated)
 		{
 			size += bx::snprintf(line+size, sizeof(line)-size, " truncated=1");
 		}
@@ -212,18 +214,27 @@ namespace bgfx
 
 	static void fallbackTrace(const char* _file, uint16_t _line, const char* _format, va_list _args)
 	{
-		char message[8192];
-		bx::vsnprintf(message, sizeof(message), _format, _args);
-		message[sizeof(message)-1] = '\0';
-		writeFallbackLog(_file, _line, message, "bgfx_fallback");
+		char message[32*1024];
+		const int32_t count = bx::vsnprintf(message, sizeof(message), _format, _args);
+		int32_t length = bx::clamp(count, 0, int32_t(sizeof(message)-1) );
+		const bool truncated = length != count;
+		if (0 < length && '\n' == message[length-1])
+		{
+			--length;
+			if (0 < length && '\r' == message[length-1])
+			{
+				--length;
+			}
+		}
+		writeFallbackLog(_file, _line, message, length, truncated, "bgfx_fallback");
 	}
 
 	static void fallbackFatal(const char* _file, uint16_t _line, Fatal::Enum _code, const char* _message)
 	{
-		char message[16384];
-		bx::snprintf(message, sizeof(message), "BGFX FATAL 0x%08x: %s", _code, _message);
-		message[sizeof(message)-1] = '\0';
-		writeFallbackLog(_file, _line, message, "fatal");
+		char message[32*1024];
+		const int32_t count = bx::snprintf(message, sizeof(message), "BGFX FATAL 0x%08x: %s", _code, _message);
+		const int32_t length = bx::clamp(count, 0, int32_t(sizeof(message)-1) );
+		writeFallbackLog(_file, _line, message, length, length != count, "fatal");
 	}
 
 	struct CallbackStub : public CallbackI
