@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
@@ -57,7 +58,8 @@ for case in cases:
         }, indent=2) + "\n")
         if case == "fallback-large":
             assert result.returncode == 0 and len(log.splitlines()) == 1
-            assert r"large diagnostic 0x761234abcdef \0 after-null " in log and "truncated=1" in log
+            address = 0x761234ABCDEF & ((1 << (struct.calcsize("P") * 8)) - 1)
+            assert rf"large diagnostic 0x{address:x} \0 after-null " in log and "truncated=1" in log
             assert log.count("[MXR_BGFX]") == 1
             print(f"PASS {case}")
             continue
@@ -86,6 +88,11 @@ for case in cases:
             f"process exited {result.returncode}",
         )
         assert "CHECK finished" in data
+        if case == "fallback-after":
+            entries = [entry for entry in data.splitlines() if "after callback: 88% {teardown}" in entry]
+            assert len(entries) == 1 and entries[0].startswith("[MXR_BGFX] event=bgfx_fallback ")
+            assert entries[0].count("[MXR_BGFX]") == 1
+
         if case.startswith("fault-"):
             a, b = re.search(r"FAULT windows A=(\d+) B=(\d+)", data).groups()
             first_frame = set(re.findall(r"FAULT present frame=1 window=(\d+)", data))

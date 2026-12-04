@@ -453,6 +453,11 @@ int main(int argc, char** argv)
         bgfx::destroy(buffer);
         bgfx::destroy(program);
     }
+    else if (0 == std::strcmp(mode, "fallback-after"))
+    {
+        touch(0, defaultFb, 16);
+        bgfx::frame();
+    }
     else return 10;
 
     phase("cleanup");
@@ -463,6 +468,8 @@ int main(int argc, char** argv)
     bgfx::destroy(secondFb);
     bgfx::frame();
     bgfx::shutdown();
+    if (0 == std::strcmp(mode, "fallback-after"))
+        bgfx::trace(__FILE__, __LINE__, "after callback: %s", "88% {teardown}");
     XDestroyWindow(display, second);
     XDestroyWindow(display, window);
     XDestroyWindow(display, anchor);
