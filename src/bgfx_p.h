@@ -6756,6 +6756,7 @@ namespace bgfx
 
 		// render thread
 		void flip();
+	void retireRemovedRenderer();
 		RenderFrame::Enum renderFrame(int32_t _msecs = -1);
 		void flushTextureUpdateBatch(CommandBuffer& _cmdbuf);
 		void rendererExecCommands(CommandBuffer& _cmdbuf);

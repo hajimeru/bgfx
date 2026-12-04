@@ -73,6 +73,28 @@ for case in cases:
                 assert "action=retire-device" in data
                 assert "CHECK device-lost fallback is Noop" in data
                 assert not re.search(r"FAULT present frame=[2-4] window=", data)
+            elif case == "fault-rtt":
+                assert "FAULT injected operation=rtt" in data
+                assert "action=skip-dependent-blit" in data
+                assert not re.search(r"FAULT present frame=[12] window=", data)
+                assert re.search(rf"FAULT present frame=[34] window={a}", data)
+                assert re.search(rf"FAULT present frame=[34] window={b}", data)
+                assert not (directory / "fault-a.tga").exists()
+                assert not (directory / "fault-b.tga").exists()
+            elif case == "fault-shotlost":
+                assert "FAULT injected operation=shotlost" in data
+                assert "phase=screenshot-make-current action=retire-device" in data
+                assert "CHECK device-lost fallback is Noop" in data
+                assert not (directory / "fault-a.tga").exists()
+                assert not (directory / "fault-b.tga").exists()
+                assert not first_frame
+            elif case == "fault-shotbind":
+                assert "FAULT injected operation=shotbind" in data
+                assert "phase=screenshot operation=eglMakeCurrent" in data
+                assert "action=discard-screenshot" in data
+                assert not (directory / "fault-a.tga").exists()
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                assert a in first_frame and b in first_frame
             elif case == "fault-present":
                 assert "FAULT injected operation=present" in data
                 assert "action=skip-present" in data and "action=resume-present" in data
@@ -97,7 +119,7 @@ for case in cases:
                     assert re.search(r"NOTICE .*readback=0x[0-9a-f]+", data)
                 if case == "fault-pending":
                     assert "origin=pending phase=submit-entry" in data
-                if case not in ("fault-pre", "fault-pending", "fault-resolve", "fault-main", "fault-compute"):
+                if case not in ("fault-pre", "fault-pending", "fault-resolve", "fault-main", "fault-compute", "fault-copy"):
                     assert b in first_frame
                     assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
                 else:

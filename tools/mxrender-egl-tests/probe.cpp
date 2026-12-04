@@ -157,6 +157,9 @@ int main(int argc, char** argv)
         const bool testDraw = 0 == std::strncmp(mode, "fault-draw", 10);
         const bool testResource = 0 == std::strcmp(mode, "fault-pre");
         const bool testDestroy = 0 == std::strcmp(mode, "fault-post");
+        const bool testRtt = 0 == std::strcmp(mode, "fault-rtt");
+        const bool testCopy = testRtt || 0 == std::strcmp(mode, "fault-copy");
+        const bool loseScreenshotContext = 0 == std::strcmp(mode, "fault-shotlost");
         const bool loseMain = 0 == std::strcmp(mode, "fault-lost-main");
         const bool testMain = 0 == std::strcmp(mode, "fault-main") || loseMain;
         const bool testCompute = 0 == std::strcmp(mode, "fault-compute");
@@ -198,7 +201,7 @@ int main(int argc, char** argv)
         bgfx::TextureHandle image = BGFX_INVALID_HANDLE;
         uint8_t pixels[16 * 16 * 4];
         std::memset(pixels, 0x5a, sizeof(pixels));
-        if (testDestroy || testCompute)
+        if (testDestroy || testCompute || testCopy)
         {
             offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
             if (testCompute)
@@ -210,7 +213,7 @@ int main(int argc, char** argv)
             touch(0, offscreen, 16);
             bgfx::frame();
         }
-        if (testResource)
+        if (testResource || testCopy)
         {
             staging = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
                                             BGFX_TEXTURE_READ_BACK | BGFX_TEXTURE_BLIT_DST);
@@ -218,7 +221,7 @@ int main(int argc, char** argv)
         }
         for (int frame = 1; frame <= 4; ++frame)
         {
-            mark(loseMain ? anchor : window, frame);
+            mark((loseMain || testRtt) ? anchor : window, frame);
             if (0 == std::strcmp(mode, "fault-resolve"))
             {
                 if (frame == 1) bgfx::reset(16, 16, BGFX_RESET_MSAA_X4 | BGFX_RESET_FLIP_AFTER_RENDER);
@@ -229,6 +232,11 @@ int main(int argc, char** argv)
                 offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
                 touch(0, offscreen, 16);
                 bgfx::readTexture(staging, pixels);
+            }
+            if (testCopy)
+            {
+                if (!testRtt || frame != 2) touch(0, offscreen, 16, 0x1010e0ff);
+                bgfx::blit(1, staging, 0, 0, bgfx::getTexture(offscreen), 0, 0, 16, 16);
             }
             touch(1, windowFb, 64);
             touch(2, secondFb, 64, 0xe04010ff);
@@ -272,7 +280,7 @@ int main(int argc, char** argv)
                 bgfx::requestScreenShot(secondFb, "fault-b");
             }
             bgfx::frame();
-            if (frame == 1 && 0 == std::strncmp(mode, "fault-lost", 10))
+            if (frame == 1 && (0 == std::strncmp(mode, "fault-lost", 10) || loseScreenshotContext))
             {
                 if (bgfx::getRendererType() != bgfx::RendererType::Noop) return 24;
                 std::fprintf(stderr, "CHECK device-lost fallback is Noop\n");

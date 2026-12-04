@@ -8,6 +8,14 @@ package=$(realpath -- "$1")
 output=$(mktemp -d /tmp/bgfx-egl-tests.XXXXXX)
 printf 'Logs: %s\n' "$output"
 shift
+if [ "${1:-}" = --recovery ]; then
+    shift
+    set -- timer timer-control occlusion occlusion-control occlusion-reuse resize resize-control \
+        resize-flip-after screenshot screenshot-control msaa last-msaa-blit fault-control fault-bind \
+        fault-bind-repeat fault-draw fault-draw-strict fault-read fault-query fault-timer fault-pending \
+        fault-pre fault-post fault-present fault-lost fault-lost-main fault-compute fault-resolve \
+        fault-main fault-init fault-copy fault-rtt fault-shotbind fault-shotlost "$@"
+fi
 
 gcc -shared -fPIC -O2 "$sources/trace.c" -o "$output/trace.so" -ldl -lEGL
 gcc -shared -fPIC -O2 "$sources/fault.c" -o "$output/fault.so" -ldl -lEGL

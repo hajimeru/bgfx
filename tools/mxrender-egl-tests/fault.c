@@ -11,6 +11,7 @@
 static void* (*real_dlsym)(void*, const char*);
 static PFNEGLCREATEWINDOWSURFACEPROC create_window_surface;
 static PFNEGLSWAPBUFFERSPROC swap_buffers;
+static PFNEGLMAKECURRENTPROC make_current;
 static PFNEGLGETERRORPROC egl_error;
 static PFNGLGENVERTEXARRAYSPROC gen_vertex_arrays;
 static EGLint simulated_egl_error;
@@ -24,6 +25,7 @@ static PFNGLDELETEFRAMEBUFFERSPROC delete_framebuffers;
 static PFNGLQUERYCOUNTERPROC query_counter;
 static PFNGLBEGINQUERYPROC begin_query;
 static PFNGLDISPATCHCOMPUTEPROC dispatch_compute;
+static PFNGLCOPYIMAGESUBDATAPROC copy_image;
 static int inject(const char* operation, int window_required);
 
 static struct { EGLSurface surface; EGLNativeWindowType window; } surfaces[16];
@@ -31,11 +33,13 @@ static unsigned surface_count;
 static uintptr_t target_window;
 static int armed_frame;
 static int previous_failure;
+static unsigned matching_bindings;
 
 void mxrEglTestFrame(uintptr_t window, int frame)
 {
     target_window = window;
     armed_frame = frame;
+    matching_bindings = 0;
     if (frame == 1) inject("pending", 0);
 }
 
@@ -96,9 +100,23 @@ static EGLBoolean tracked_swap(EGLDisplay display, EGLSurface surface)
     return swap_buffers(display, surface);
 }
 
+static EGLBoolean tracked_make_current(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+{
+    const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame == 1 && operation && window_for(draw) == target_window
+        && (!strcmp(operation, "shotbind") || !strcmp(operation, "shotlost"))
+        && ++matching_bindings == 2)
+    {
+        simulated_egl_error = !strcmp(operation, "shotlost") ? EGL_CONTEXT_LOST : EGL_BAD_SURFACE;
+        fprintf(stderr, "FAULT injected operation=%s frame=%d window=%lu\n", operation, armed_frame, (unsigned long)target_window);
+        return EGL_FALSE;
+    }
+    return make_current(display, draw, read, context);
+}
+
 static void fault_bind(GLenum target, GLuint framebuffer)
 {
-    if (!inject("bind", 1)) bind_framebuffer(target, framebuffer);
+    if (!inject("bind", 1) && (0 == framebuffer || !inject("rtt", 1))) bind_framebuffer(target, framebuffer);
 }
 
 static void fault_draw(GLenum mode, GLint first, GLsizei count)
@@ -163,6 +181,14 @@ static void fault_compute(GLuint x, GLuint y, GLuint z)
     if (!inject("compute", 0)) dispatch_compute(x, y, z);
 }
 
+static void fault_copy(GLuint src, GLenum src_target, GLint src_level, GLint sx, GLint sy, GLint sz,
+                       GLuint dst, GLenum dst_target, GLint dst_level, GLint dx, GLint dy, GLint dz,
+                       GLsizei w, GLsizei h, GLsizei depth)
+{
+    if (!inject("copy", 0))
+        copy_image(src, src_target, src_level, sx, sy, sz, dst, dst_target, dst_level, dx, dy, dz, w, h, depth);
+}
+
 void* dlsym(void* handle, const char* name)
 {
     if (!real_dlsym)
@@ -173,6 +199,7 @@ void* dlsym(void* handle, const char* name)
     if (strcmp(name, symbol_name) == 0) { original = (__typeof__(original))symbol; return replacement; }
     WRAP("eglCreateWindowSurface", create_window_surface, tracked_surface)
     WRAP("eglSwapBuffers", swap_buffers, tracked_swap)
+    WRAP("eglMakeCurrent", make_current, tracked_make_current)
     WRAP("eglGetError", egl_error, fault_egl_error)
     WRAP("glGenVertexArrays", gen_vertex_arrays, fault_init)
     WRAP("glBindFramebuffer", bind_framebuffer, fault_bind)
@@ -185,6 +212,7 @@ void* dlsym(void* handle, const char* name)
     WRAP("glQueryCounter", query_counter, fault_timer)
     WRAP("glBeginQuery", begin_query, fault_query)
     WRAP("glDispatchCompute", dispatch_compute, fault_compute)
+    WRAP("glCopyImageSubData", copy_image, fault_copy)
 #undef WRAP
     return symbol;
 }

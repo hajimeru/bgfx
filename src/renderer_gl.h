@@ -1554,6 +1554,9 @@ namespace bgfx { namespace gl
 		int32_t m_baseLevel = 0;
 		int32_t m_maxLevel  = -1;
 		bool    m_depthStencilTexturing = false;
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		uint32_t m_eglContentFault = 0;
+#endif
 	};
 
 	struct ShaderGL

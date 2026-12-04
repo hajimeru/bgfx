@@ -2879,16 +2879,20 @@ namespace bgfx
 			m_renderCtx->flip();
 			m_flipped = true;
 
-			if (m_renderCtx->isDeviceRemoved() )
-			{
-				// Something horribly went wrong, fallback to noop renderer.
-				rendererDestroy(m_renderCtx);
+			retireRemovedRenderer();
+		}
+	}
 
-				Init init;
-				init.type = RendererType::Noop;
-				m_renderCtx = rendererCreate(init);
-				g_caps.rendererType = RendererType::Noop;
-			}
+	void Context::retireRemovedRenderer()
+	{
+		if (m_renderCtx->isDeviceRemoved() )
+		{
+			rendererDestroy(m_renderCtx);
+
+			Init init;
+			init.type = RendererType::Noop;
+			m_renderCtx = rendererCreate(init);
+			g_caps.rendererType = RendererType::Noop;
 		}
 	}
 
@@ -2942,6 +2946,12 @@ namespace bgfx
 					BGFX_PROFILER_SCOPE("bgfx/Render submit", kColorSubmit);
 					m_renderCtx->submit(m_render, m_clearQuad, m_mipGen, m_textVideoMemBlitter);
 					m_flipped = false;
+#if BX_PLATFORM_LINUX
+					if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
+					{
+						retireRemovedRenderer();
+					}
+#endif
 				}
 
 				{
@@ -2950,6 +2960,12 @@ namespace bgfx
 					{
 						const ScreenShot& screenShot = m_render->m_screenShot[ii];
 						m_renderCtx->requestScreenShot(screenShot.handle, screenShot.filePath.getCPtr() );
+#if BX_PLATFORM_LINUX
+						if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
+						{
+							retireRemovedRenderer();
+						}
+#endif
 					}
 				}
 			}
