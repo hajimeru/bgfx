@@ -17,7 +17,7 @@ prefix to test.
 ```sh
 tools/mxrender-egl-tests/run.sh /path/to/installed/bgfx
 tools/mxrender-egl-tests/run.sh /path/to/installed/bgfx --recovery
-tools/mxrender-egl-tests/run.sh /path/to/installed/bgfx fallback-log fallback-fatal
+tools/mxrender-egl-tests/run.sh /path/to/installed/bgfx fallback-log fallback-fatal fallback-large
 ```
 
 Use Git, Python 3.12 or newer, Conan 2, and CMake. Use a Conan host profile

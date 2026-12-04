@@ -85,6 +85,11 @@
       "description": "Prefix and escape BGFX fallback runtime output",
       "dependency": "bgfx",
       "commit": "491c4b8c239dd176da19bf59a112be07d3172f34"
+    },
+    {
+      "description": "Retain context addresses and mark truncated fallback logs",
+      "dependency": "bgfx",
+      "commit": "677db8ff1555a059e0e0d519e3e23229883e7b96"
     }
   ]
 }
