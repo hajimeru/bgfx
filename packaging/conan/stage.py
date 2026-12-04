@@ -12,6 +12,7 @@ RECIPE = Path(__file__).resolve().parent
 PATCHES = (
     "0001-Use-GLSL-150-for-OpenGL-3.2-shader-headers.patch",
     "0001-shaderc-support-gl_PointSize-in-Vulkan-vertex-shader.patch",
+    "0002-Keep-OpenGL-VAOs-within-their-active-context.patch",
 )
 
 
