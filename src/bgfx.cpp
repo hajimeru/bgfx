@@ -7,6 +7,7 @@
 
 #include "bgfx_p.h"
 #include <cstdio>
+#include <cstring>
 #include <bgfx/embedded_shader.h>
 #include <bx/file.h>
 #include <bx/mutex.h>
@@ -212,10 +213,19 @@ namespace bgfx
 		std::fflush(stderr);
 	}
 
+	static int32_t formatLogVargs(char* _out, int32_t _size, const char* _format, va_list _args)
+	{
+		// BGFX uses the bx-specific %S specifier for bx::StringView.
+		return NULL != std::strstr(_format, "%S")
+			? bx::vsnprintf(_out, _size, _format, _args)
+			: std::vsnprintf(_out, size_t(_size), _format, _args)
+			;
+	}
+
 	static void fallbackTrace(const char* _file, uint16_t _line, const char* _format, va_list _args)
 	{
 		char message[32*1024];
-		const int32_t count = bx::vsnprintf(message, sizeof(message), _format, _args);
+		const int32_t count = formatLogVargs(message, sizeof(message), _format, _args);
 		int32_t length = bx::clamp(count, 0, int32_t(sizeof(message)-1) );
 		const bool truncated = length != count;
 		if (0 < length && '\n' == message[length-1])
@@ -607,12 +617,12 @@ namespace bgfx
 		char* out = temp;
 		va_list copy;
 		va_copy(copy, argList);
-		int32_t len = bx::vsnprintf(out, sizeof(temp), _format, copy);
+		int32_t len = formatLogVargs(out, sizeof(temp), _format, copy);
 		va_end(copy);
 		if ( (int32_t)sizeof(temp) <= len)
 		{
 			out = (char*)BX_STACK_ALLOC(len+1);
-			len = bx::vsnprintf(out, len+1, _format, argList);
+			len = formatLogVargs(out, len+1, _format, argList);
 		}
 		out[bx::max(0, len)] = '\0';
 

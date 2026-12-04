@@ -57,7 +57,7 @@ for case in cases:
         }, indent=2) + "\n")
         if case == "fallback-large":
             assert result.returncode == 0 and len(log.splitlines()) == 1
-            assert "large diagnostic " in log and "truncated=1" in log
+            assert r"large diagnostic 0x761234abcdef \0 after-null " in log and "truncated=1" in log
             assert log.count("[MXR_BGFX]") == 1
             print(f"PASS {case}")
             continue

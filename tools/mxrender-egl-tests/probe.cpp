@@ -55,7 +55,7 @@ int main(int argc, char** argv)
     {
         static char longText[40 * 1024];
         std::memset(longText, 'x', sizeof(longText)-1);
-        bgfx::trace(__FILE__, __LINE__, "large diagnostic %s", longText);
+        bgfx::trace(__FILE__, __LINE__, "large diagnostic %p %c after-null %s", reinterpret_cast<void*>(uintptr_t(0x761234abcdefULL)), 0, longText);
         return 0;
     }
     if (0 == std::strcmp(mode, "fallback-fatal"))
