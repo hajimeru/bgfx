@@ -1,0 +1,130 @@
+diff --git a/src/renderer.h b/src/renderer.h
+index c913b260d4a6..fb871238dd8c 100644
+--- a/src/renderer.h
++++ b/src/renderer.h
+@@ -838,14 +838,15 @@ namespace bgfx
+ 			m_frame->m_perfStats.numViews = m_numViews;
+ 		}
+ 
+-		void begin(uint16_t _view)
++		void begin(uint16_t _view, bool _withGpuQuery = true)
+ 		{
+ 			if (m_enabled)
+ 			{
+ 				ViewStats& viewStats   = m_frame->m_perfStats.viewStats[m_numViews];
+ 				viewStats.cpuTimeBegin = bx::getHPCounter();
+ 
+-				m_queryIdx = m_gpuTimer.begin(_view, m_frame->m_frameNum);
++				m_queryIdx = _withGpuQuery ? m_gpuTimer.begin(_view, m_frame->m_frameNum) : UINT32_MAX;
++				m_viewActive = !_withGpuQuery || UINT32_MAX != m_queryIdx;
+ 
+ 				viewStats.view = ViewId(_view);
+ 				bx::strCopy(viewStats.name
+@@ -857,20 +858,27 @@ namespace bgfx
+ 
+ 		void end()
+ 		{
+-			if (m_enabled
+-			&&  UINT32_MAX != m_queryIdx)
++			if (m_viewActive)
+ 			{
+-				m_gpuTimer.end(m_queryIdx);
+-
+ 				ViewStats& viewStats = m_frame->m_perfStats.viewStats[m_numViews];
+-				const typename Ty::Result& result = m_gpuTimer.m_result[viewStats.view];
+-
+-				viewStats.cpuTimeEnd   = bx::getHPCounter();
+-				viewStats.gpuTimeBegin = result.m_begin;
+-				viewStats.gpuTimeEnd   = result.m_end;
+-				viewStats.gpuFrameNum  = result.m_frameNum;
++				if (UINT32_MAX != m_queryIdx)
++				{
++					m_gpuTimer.end(m_queryIdx);
++					const typename Ty::Result& result = m_gpuTimer.m_result[viewStats.view];
++					viewStats.gpuTimeBegin = result.m_begin;
++					viewStats.gpuTimeEnd   = result.m_end;
++					viewStats.gpuFrameNum  = result.m_frameNum;
++				}
++				else
++				{
++					viewStats.gpuTimeBegin = 0;
++					viewStats.gpuTimeEnd   = 0;
++					viewStats.gpuFrameNum  = 0;
++				}
+ 
++				viewStats.cpuTimeEnd = bx::getHPCounter();
+ 				++m_numViews;
++				m_viewActive = false;
+ 				m_queryIdx = UINT32_MAX;
+ 			}
+ 		}
+@@ -881,6 +889,7 @@ namespace bgfx
+ 		uint32_t m_queryIdx;
+ 		uint16_t m_numViews;
+ 		bool     m_enabled;
++		bool     m_viewActive = false;
+ 	};
+ 
+ } // namespace bgfx
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+index 90b3f07c51c4..be6fe14f56ba 100644
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -8498,6 +8498,7 @@ namespace bgfx { namespace gl
+ 
+ 			viewState.m_rect = _render->m_view[0].m_rect;
+ 			int32_t numItems = _render->m_numRenderItems;
++			bool eglWindowView = false;
+ 
+ 			for (int32_t item = 0; item < numItems;)
+ 			{
+@@ -8541,7 +8542,12 @@ namespace bgfx { namespace gl
+ 					setViewType(view, "  ");
+ 					BGFX_GL_PROFILER_BEGIN(view, kColorView);
+ 
+-					profiler.begin(view);
++					// The query pools belong to the main EGL context.
++					eglWindowView = BX_ENABLED(BGFX_USE_EGL)
++						&& isValid(fbh)
++						&& NULL != m_frameBuffers[fbh.idx].m_swapChain
++						;
++					profiler.begin(view, !eglWindowView);
+ 
+ 					viewState.m_rect = _render->m_view[view].m_rect;
+ 
+@@ -8759,7 +8765,7 @@ namespace bgfx { namespace gl
+ 
+ 				const bool hasOcclusionQuery = 0 != (draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY);
+ 				{
+-					const bool occluded = true
++					const bool occluded = !eglWindowView
+ 						&& isValid(draw.m_occlusionQuery)
+ 						&& !hasOcclusionQuery
+ 						&& !isVisible(_render, draw.m_occlusionQuery, 0 != (draw.m_submitFlags&BGFX_SUBMIT_INTERNAL_OCCLUSION_VISIBLE) )
+@@ -9371,10 +9377,16 @@ namespace bgfx { namespace gl
+ 						uint32_t numPrimsRendered  = 0;
+ 						uint32_t numDrawIndirect   = 0;
+ 
+-						if (hasOcclusionQuery)
++						const bool issueOcclusionQuery = hasOcclusionQuery && !eglWindowView;
++						if (issueOcclusionQuery)
+ 						{
+ 							m_occlusionQuery.begin(_render, draw.m_occlusionQuery);
+ 						}
++						else if (hasOcclusionQuery)
++						{
++							m_occlusionQuery.invalidate(draw.m_occlusionQuery);
++							_render->m_occlusion[draw.m_occlusionQuery.idx] = INT32_MIN;
++						}
+ 
+ 						if (isValid(draw.m_indirectBuffer) )
+ 						{
+@@ -9527,7 +9539,7 @@ namespace bgfx { namespace gl
+ 							}
+ 						}
+ 
+-						if (hasOcclusionQuery)
++						if (issueOcclusionQuery)
+ 						{
+ 							m_occlusionQuery.end();
+ 						}

@@ -50,6 +50,21 @@
       "description": "Keep OpenGL VAOs within their active context",
       "dependency": "bgfx",
       "commit": "dd57882e5e73f78e6f3ff4ea56c41983ba1bedb9"
+    },
+    {
+      "description": "Skip EGL window GPU queries in the main context pools",
+      "dependency": "bgfx",
+      "commit": "d72d5ac824f364448bf9cad7e56d8ff69d056087"
+    },
+    {
+      "description": "Restore the EGL main context after temporary swaps and keep framebuffer resolve in its owning context",
+      "dependency": "bgfx",
+      "commit": "83cc3c308cf3070185d0449d97a54ea0fe7651cd"
+    },
+    {
+      "description": "Resolve the last EGL target before trailing blits and clear clipped window query results",
+      "dependency": "bgfx",
+      "commit": "c43157fe5a188ef0e5ce0f8ba3c2416af89f9e2b"
     }
   ]
 }

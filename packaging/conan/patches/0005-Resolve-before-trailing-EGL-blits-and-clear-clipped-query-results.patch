@@ -1,0 +1,43 @@
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+index ed276c3bdf87..dcd8e33989e5 100644
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -8815,6 +8815,12 @@ namespace bgfx { namespace gl
+ 				const RenderDraw& draw = renderItem.draw;
+ 
+ 				const bool hasOcclusionQuery = 0 != (draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY);
++				if (hasOcclusionQuery && eglWindowView)
++				{
++					m_occlusionQuery.invalidate(draw.m_occlusionQuery);
++					_render->m_occlusion[draw.m_occlusionQuery.idx] = INT32_MIN;
++				}
++
+ 				{
+ 					const bool occluded = !eglWindowView
+ 						&& isValid(draw.m_occlusionQuery)
+@@ -9433,11 +9439,6 @@ namespace bgfx { namespace gl
+ 						{
+ 							m_occlusionQuery.begin(_render, draw.m_occlusionQuery);
+ 						}
+-						else if (hasOcclusionQuery)
+-						{
+-							m_occlusionQuery.invalidate(draw.m_occlusionQuery);
+-							_render->m_occlusion[draw.m_occlusionQuery.idx] = INT32_MIN;
+-						}
+ 
+ 						if (isValid(draw.m_indirectBuffer) )
+ 						{
+@@ -9616,9 +9617,12 @@ namespace bgfx { namespace gl
+ 				BGFX_GL_PROFILER_BEGIN(view, kColorCompute);
+ 			}
+ 
+-			submitBlit(bs, BGFX_CONFIG_MAX_VIEWS);
+ #if BGFX_USE_EGL
++			// Blit-only views do not enter the draw loop or resolve the last target.
+ 			resolveFrameBuffer(BGFX_INVALID_HANDLE);
++#endif
++			submitBlit(bs, BGFX_CONFIG_MAX_VIEWS);
++#if BGFX_USE_EGL
+ 			discardFrameBuffer();
+ 			m_fbh = BGFX_INVALID_HANDLE;
+ 			m_fbDiscard = BGFX_CLEAR_NONE;

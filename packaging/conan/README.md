@@ -3,7 +3,9 @@
 The fork packages BGFX API 154 as `bgfx/1.154.0-mxrpatches.1@internal/mxrender`.
 The [source lock](source-lock.json) pins BGFX, bimg, bx, and bgfx.cmake. The
 [patches](patches) add the GLSL 150 OpenGL shader header, Vulkan vertex shader
-`gl_PointSize` support, and correct VAO ownership when OpenGL swaps contexts.
+`gl_PointSize` support, and correct EGL context ownership for VAOs and framebuffers. EGL
+window views retain CPU profiling. GPU queries continue on the main context,
+and window draws proceed when a GPU query is unavailable.
 
 Use Git, Python 3.12 or newer, Conan 2, and CMake. Use a Conan host profile
 that matches the compiler and architecture of your MxRender build. From the

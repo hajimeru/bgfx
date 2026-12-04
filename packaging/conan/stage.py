@@ -13,6 +13,9 @@ PATCHES = (
     "0001-Use-GLSL-150-for-OpenGL-3.2-shader-headers.patch",
     "0001-shaderc-support-gl_PointSize-in-Vulkan-vertex-shader.patch",
     "0002-Keep-OpenGL-VAOs-within-their-active-context.patch",
+    "0003-Keep-EGL-window-queries-out-of-main-context-pools.patch",
+    "0004-Keep-EGL-framebuffers-in-their-owning-context.patch",
+    "0005-Resolve-before-trailing-EGL-blits-and-clear-clipped-query-results.patch",
 )
 
 
