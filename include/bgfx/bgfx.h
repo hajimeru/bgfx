@@ -2430,6 +2430,38 @@ namespace bgfx
 	///
 	void setDebug(uint32_t _debug);
 
+#define BGFX_HAS_OPENGL_FAULT_CALLBACK 1
+
+	/// Disposition of an OpenGL/EGL operation that failed on the render thread.
+	enum class OpenGLFaultAction : uint8_t
+	{
+		DropFrame,
+		DropWindow,
+		PauseWindow,
+		ResumeWindow,
+		FailScreenshot,
+		RetireDevice,
+		AttachWindow,
+	};
+
+	struct OpenGLFault
+	{
+		OpenGLFaultAction action;
+		uint32_t id;
+		uint32_t frame;
+		uint16_t view;
+		uint16_t framebuffer;
+		uintptr_t nativeWindow;
+		uint32_t windowGeneration;
+		const char* screenshot; //!< A request identifier, valid for the duration of the callback.
+	};
+
+	using OpenGLFaultCallback = void (*)(const OpenGLFault&, void*);
+
+	/// Install before init and clear after shutdown. The callback runs on the render
+	/// thread and must not invoke BGFX APIs. Null leaves default logging in place.
+	void setOpenGLFaultCallback(OpenGLFaultCallback _callback, void* _userData = NULL);
+
 	/// Clear internal debug text buffer.
 	///
 	/// @param[in] _attr Background color.

@@ -1,6 +1,7 @@
 #include <bgfx/bgfx.h>
 #include <X11/Xlib.h>
 #include <EGL/egl.h>
+#include <dlfcn.h>
 #include <GL/glcorearb.h>
 
 #include <cstdint>
@@ -24,6 +25,16 @@ static void touch(bgfx::ViewId view, bgfx::FrameBufferHandle fb, uint16_t size, 
     bgfx::touch(view);
 }
 
+#if defined(BGFX_HAS_OPENGL_FAULT_CALLBACK)
+static void notice(const bgfx::OpenGLFault& fault, void*)
+{
+    std::fprintf(stderr, "NOTICE action=%u id=%u frame=%u fb=%u window=%lu generation=%u shot=%s\n",
+                 unsigned(fault.action), fault.id, fault.frame, fault.framebuffer,
+                 static_cast<unsigned long>(fault.nativeWindow), fault.windowGeneration,
+                 fault.screenshot ? fault.screenshot : "-");
+}
+#endif
+
 int main(int argc, char** argv)
 {
     if (argc != 2) return 2;
@@ -39,6 +50,9 @@ int main(int argc, char** argv)
     XMapWindow(display, second);
     XSync(display, False);
 
+#if defined(BGFX_HAS_OPENGL_FAULT_CALLBACK)
+    bgfx::setOpenGLFaultCallback(notice);
+#endif
     bgfx::renderFrame();
     bgfx::Init init;
     init.type = bgfx::RendererType::OpenGL;
@@ -47,8 +61,22 @@ int main(int argc, char** argv)
     init.platformData.nwh = reinterpret_cast<void*>(anchor);
     init.resolution.width = 16;
     init.resolution.height = 16;
-    if (std::strcmp(mode, "resize-flip-after") == 0)
+    if (std::strcmp(mode, "resize-flip-after") == 0 || std::strncmp(mode, "fault-", 6) == 0)
         init.resolution.reset |= BGFX_RESET_FLIP_AFTER_RENDER;
+    if (0 == std::strcmp(mode, "fault-init"))
+    {
+        auto mark = reinterpret_cast<void (*)(uintptr_t, int)>(dlsym(RTLD_DEFAULT, "mxrEglTestFrame"));
+        if (mark == nullptr) return 22;
+        mark(anchor, 1);
+        if (bgfx::init(init))
+        {
+            bgfx::shutdown();
+            return 23;
+        }
+        std::fprintf(stderr, "CHECK failed init returned to caller\n");
+        XCloseDisplay(display);
+        return 0;
+    }
     if (!bgfx::init(init)) return 4;
     phase("main");
     auto getString = reinterpret_cast<PFNGLGETSTRINGPROC>(eglGetProcAddress("glGetString"));
@@ -120,6 +148,84 @@ int main(int argc, char** argv)
         }
         bgfx::requestScreenShot(defaultFb, "msaa-main-shot");
         bgfx::frame();
+    }
+    else if (std::strncmp(mode, "fault-", 6) == 0)
+    {
+        auto mark = reinterpret_cast<void (*)(uintptr_t, int)>(dlsym(RTLD_DEFAULT, "mxrEglTestFrame"));
+        if (mark == nullptr) return 22;
+        const bool testDraw = 0 == std::strncmp(mode, "fault-draw", 10);
+        const bool testResource = 0 == std::strcmp(mode, "fault-pre");
+        const bool testMain = 0 == std::strcmp(mode, "fault-main");
+        const bool testQuery = 0 == std::strcmp(mode, "fault-query");
+        bgfx::OcclusionQueryHandle query = BGFX_INVALID_HANDLE;
+        if (testQuery) query = bgfx::createOcclusionQuery();
+        bgfx::VertexLayout layout;
+        layout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
+        static const float vertices[] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
+        const auto buffer = bgfx::createVertexBuffer(bgfx::copy(vertices, sizeof(vertices)), layout);
+        const auto vs = bgfx::createShader(bgfx::copy(vs_clear_glsl, sizeof(vs_clear_glsl)));
+        const auto fs = bgfx::createShader(bgfx::copy(fs_clear1_glsl, sizeof(fs_clear1_glsl)));
+        const auto program = bgfx::createProgram(vs, fs, true);
+        fprintf(stderr, "FAULT windows A=%lu B=%lu\n", window, second);
+        touch(1, windowFb, 64);
+        touch(2, secondFb, 64, 0xe04010ff);
+        bgfx::frame();
+        bgfx::frame();
+        bgfx::FrameBufferHandle offscreen = BGFX_INVALID_HANDLE;
+        for (int frame = 1; frame <= 4; ++frame)
+        {
+            mark(window, frame);
+            if (0 == std::strcmp(mode, "fault-resolve"))
+            {
+                if (frame == 1) bgfx::reset(16, 16, BGFX_RESET_MSAA_X4 | BGFX_RESET_FLIP_AFTER_RENDER);
+                touch(0, defaultFb, 16);
+            }
+            if (testResource && frame == 1)
+            {
+                offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
+                touch(0, offscreen, 16);
+            }
+            touch(1, windowFb, 64);
+            touch(2, secondFb, 64, 0xe04010ff);
+            if (testMain)
+            {
+                bgfx::setViewFrameBuffer(0, defaultFb);
+                bgfx::setViewRect(0, 0, 0, 16, 16);
+                bgfx::setVertexBuffer(0, buffer);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+                bgfx::submit(0, program);
+            }
+            if (testQuery)
+            {
+                bgfx::setViewFrameBuffer(0, defaultFb);
+                bgfx::setViewRect(0, 0, 0, 16, 16);
+                bgfx::setVertexBuffer(0, buffer);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+                bgfx::submit(0, program, query);
+            }
+            if (testDraw)
+            {
+                bgfx::setVertexBuffer(0, buffer);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+                bgfx::submit(1, program);
+            }
+            if (frame == 1)
+            {
+                bgfx::requestScreenShot(windowFb, "fault-a");
+                bgfx::requestScreenShot(secondFb, "fault-b");
+            }
+            bgfx::frame();
+            if (frame == 1 && 0 == std::strcmp(mode, "fault-lost"))
+            {
+                if (bgfx::getRendererType() != bgfx::RendererType::Noop) return 24;
+                std::fprintf(stderr, "CHECK device-lost fallback is Noop\n");
+            }
+        }
+        mark(window, -1);
+        if (bgfx::isValid(offscreen)) bgfx::destroy(offscreen);
+        if (bgfx::isValid(query)) bgfx::destroy(query);
+        bgfx::destroy(buffer);
+        bgfx::destroy(program);
     }
     else if (std::strcmp(mode, "last-msaa-blit") == 0)
     {

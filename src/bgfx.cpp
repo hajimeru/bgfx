@@ -386,6 +386,8 @@ namespace bgfx
 	static bool s_graphicsDebuggerPresent = false;
 
 	CallbackI* g_callback = NULL;
+	static OpenGLFaultCallback s_openGLFaultCallback = NULL;
+	static void* s_openGLFaultUserData = NULL;
 	bx::AllocatorI* g_allocator = NULL;
 
 	Caps g_caps;
@@ -550,6 +552,20 @@ namespace bgfx
 		}
 
 		va_end(argList);
+	}
+
+	void setOpenGLFaultCallback(OpenGLFaultCallback _callback, void* _userData)
+	{
+		s_openGLFaultCallback = _callback;
+		s_openGLFaultUserData = _userData;
+	}
+
+	void notifyOpenGLFault(const OpenGLFault& _fault)
+	{
+		if (NULL != s_openGLFaultCallback)
+		{
+			s_openGLFaultCallback(_fault, s_openGLFaultUserData);
+		}
 	}
 
 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...)

@@ -31,22 +31,27 @@
 // on the following platforms.
 #define BGFX_GL_CONFIG_UNIFORM_CACHE BX_PLATFORM_EMSCRIPTEN
 
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+#	define BGFX_GL_CHECK_DEBUG_GROUP(_call) GL_CHECK_I(_call)
+#else
+#	define BGFX_GL_CHECK_DEBUG_GROUP(_call) GL_CHECK(_call)
+#endif
 #define BGFX_GL_PROFILER_BEGIN(_view, _abgr)                                               \
 	BX_MACRO_BLOCK_BEGIN                                                                   \
-		GL_CHECK(glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, s_viewName[view]) ); \
+		BGFX_GL_CHECK_DEBUG_GROUP(glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, s_viewName[view]) ); \
 		BGFX_PROFILER_BEGIN(s_viewName[view], _abgr);                                      \
 	BX_MACRO_BLOCK_END
 
 #define BGFX_GL_PROFILER_BEGIN_LITERAL(_name, _abgr)                                       \
 	BX_MACRO_BLOCK_BEGIN                                                                   \
-		GL_CHECK(glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, "" _name) );         \
+		BGFX_GL_CHECK_DEBUG_GROUP(glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, "" _name) );         \
 		BGFX_PROFILER_BEGIN_LITERAL("" _name, _abgr);                                      \
 	BX_MACRO_BLOCK_END
 
 #define BGFX_GL_PROFILER_END()        \
 	BX_MACRO_BLOCK_BEGIN              \
 		BGFX_PROFILER_END();          \
-		GL_CHECK(glPopDebugGroup() ); \
+		BGFX_GL_CHECK_DEBUG_GROUP(glPopDebugGroup() ); \
 	BX_MACRO_BLOCK_END
 
 #if BGFX_CONFIG_RENDERER_OPENGL
@@ -1246,13 +1251,33 @@ namespace bgfx { namespace gl
 
 #define IGNORE_GL_ERROR_CHECK(...) BX_NOOP()
 
-#if BGFX_CONFIG_DEBUG
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+	void recordEglGlState(const char* _operation, void* _actual, void* _expected, uint32_t _object);
+	bool allowEglGlCall();
+	void checkEglGlCall(const char* _file, uint16_t _line, const char* _call);
+	bool checkEglQueryCall(const char* _file, uint16_t _line, const char* _call);
+#	define GL_CHECK(_call)                                                     \
+		BX_MACRO_BLOCK_BEGIN                                                  \
+			if (allowEglGlCall() )                                             \
+			{                                                                  \
+				_call;                                                        \
+				checkEglGlCall(__FILE__, uint16_t(__LINE__), #_call);            \
+			}                                                                  \
+		BX_MACRO_BLOCK_END
+#	define GL_CHECK_I(_call) _GL_CHECK(IGNORE_GL_ERROR_CHECK, _call)
+#elif BGFX_CONFIG_DEBUG
 #	define GL_CHECK(_call)   _GL_CHECK(BX_ASSERT, _call)
 #	define GL_CHECK_I(_call) _GL_CHECK(IGNORE_GL_ERROR_CHECK, _call)
 #else
 #	define GL_CHECK(_call)   _call
 #	define GL_CHECK_I(_call) _call
 #endif // BGFX_CONFIG_DEBUG
+
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+#	define GL_QUERY_CHECK(_call) (_call, checkEglQueryCall(__FILE__, uint16_t(__LINE__), #_call))
+#else
+#	define GL_QUERY_CHECK(_call) ([&]() { GL_CHECK(_call); return true; }())
+#endif
 
 #define GL_IMPORT_TYPEDEFS 1
 #define GL_IMPORT(_optional, _proto, _func, _import) extern _proto _func
@@ -1573,6 +1598,15 @@ namespace bgfx { namespace gl
 		uint8_t  m_num;
 		uint8_t  m_numTh;
 		bool     m_needPresent;
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		bool     m_eglFrameFailed = false;
+		uint32_t m_eglResourceFault = 0;
+		uint32_t m_eglLastWindowFault = 0;
+		uint32_t m_eglLastPresentFault = 0;
+		uint32_t m_eglWindowGeneration = 0;
+		uint8_t  m_eglFailureStreak = 0;
+		uint8_t  m_eglPresentFailures = 0;
+#endif
 		Attachment m_attachment[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
 	};
 
@@ -1665,13 +1699,20 @@ namespace bgfx { namespace gl
 			query.m_resultIdx = _resultIdx;
 			query.m_frameNum = _frameNum;
 			query.m_ready     = false;
-
-			GL_CHECK(glQueryCounter(query.m_begin
-				, GL_TIMESTAMP
-				) );
-
+			query.m_valid     = GL_QUERY_CHECK(glQueryCounter(query.m_begin, GL_TIMESTAMP) );
 			m_control.commit(1);
 
+			if (!query.m_valid)
+			{
+				query.m_ready = true;
+				result.m_begin = 0;
+				result.m_end = 0;
+				result.m_frameNum = 0;
+				while (update() )
+				{
+				}
+				return UINT32_MAX;
+			}
 			return idx;
 		}
 
@@ -1680,9 +1721,7 @@ namespace bgfx { namespace gl
 			Query& query = m_query[_idx];
 			query.m_ready = true;
 
-			GL_CHECK(glQueryCounter(query.m_end
-				, GL_TIMESTAMP
-				) );
+			query.m_valid = GL_QUERY_CHECK(glQueryCounter(query.m_end, GL_TIMESTAMP) );
 
 			while (update() )
 			{
@@ -1700,32 +1739,27 @@ namespace bgfx { namespace gl
 					return false;
 				}
 
-				GLint available;
-				GL_CHECK(glGetQueryObjectiv(query.m_end
-					, GL_QUERY_RESULT_AVAILABLE
-					, &available
-					) );
-
-				if (available)
+				GLint available = GL_FALSE;
+				query.m_valid = query.m_valid
+					&& GL_QUERY_CHECK(glGetQueryObjectiv(query.m_end, GL_QUERY_RESULT_AVAILABLE, &available) );
+				if (query.m_valid && !available)
 				{
-					m_control.consume(1);
-
-					Result& result = m_result[query.m_resultIdx];
-					--result.m_pending;
-					result.m_frameNum = query.m_frameNum;
-
-					GL_CHECK(glGetQueryObjectui64v(query.m_begin
-						, GL_QUERY_RESULT
-						, &result.m_begin
-						) );
-
-					GL_CHECK(glGetQueryObjectui64v(query.m_end
-						, GL_QUERY_RESULT
-						, &result.m_end
-						) );
-
-					return true;
+					return false;
 				}
+
+				GLuint64 begin = 0;
+				GLuint64 end = 0;
+				query.m_valid = query.m_valid
+					&& GL_QUERY_CHECK(glGetQueryObjectui64v(query.m_begin, GL_QUERY_RESULT, &begin) )
+					&& GL_QUERY_CHECK(glGetQueryObjectui64v(query.m_end, GL_QUERY_RESULT, &end) );
+
+				m_control.consume(1);
+				Result& result = m_result[query.m_resultIdx];
+				--result.m_pending;
+				result.m_begin = query.m_valid ? begin : 0;
+				result.m_end = query.m_valid ? end : 0;
+				result.m_frameNum = query.m_valid ? query.m_frameNum : 0;
+				return true;
 			}
 
 			return false;
@@ -1754,6 +1788,7 @@ namespace bgfx { namespace gl
 			uint32_t m_resultIdx;
 			uint32_t m_frameNum;
 			bool     m_ready;
+			bool     m_valid;
 		};
 
 		Result m_result[BGFX_CONFIG_MAX_VIEWS+1];
@@ -1771,10 +1806,12 @@ namespace bgfx { namespace gl
 
 		void create();
 		void destroy();
-		void begin(Frame* _render, OcclusionQueryHandle _handle);
-		void end();
+		bool begin(Frame* _render, OcclusionQueryHandle _handle);
+		void end(Frame* _render);
 		void resolve(Frame* _render, bool _wait = false);
 		void invalidate(OcclusionQueryHandle _handle);
+		void fail(Frame* _render, OcclusionQueryHandle _handle);
+		bool m_unavailable[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
 
 		struct Query
 		{

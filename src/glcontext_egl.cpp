@@ -203,8 +203,18 @@ WL_EGL_IMPORT
 
 		~SwapChainGL()
 		{
-			EGL_CHECK(eglDestroyContext(m_display, m_context) );
-			EGL_CHECK(eglDestroySurface(m_display, m_surface) );
+#	if BX_PLATFORM_LINUX
+			if (m_contextLost)
+			{
+				eglDestroyContext(m_display, m_context);
+				eglDestroySurface(m_display, m_surface);
+			}
+			else
+#	endif
+			{
+				EGL_CHECK(eglDestroyContext(m_display, m_context) );
+				EGL_CHECK(eglDestroySurface(m_display, m_surface) );
+			}
 #	if BX_PLATFORM_LINUX
 			if (m_eglWindow)
 			{
@@ -229,6 +239,7 @@ WL_EGL_IMPORT
 		EGLSurface m_surface;
 #	if BX_PLATFORM_LINUX
 		wl_egl_window *m_eglWindow;
+		bool m_contextLost = false;
 #	endif
 	};
 
@@ -554,7 +565,6 @@ WL_EGL_IMPORT
 			BGFX_FATAL(m_surface != EGL_NO_SURFACE, Fatal::UnableToInitialize, "Failed to create surface.");
 
 			const bool hasEglKhrCreateContext = !bx::findIdentifierMatch(extensions, "EGL_KHR_create_context").isEmpty();
-			const bool hasEglKhrNoError       = !bx::findIdentifierMatch(extensions, "EGL_KHR_create_context_no_error").isEmpty();
 
 			for (uint32_t ii = 0; ii < 2; ++ii)
 			{
@@ -563,7 +573,7 @@ WL_EGL_IMPORT
 				EGLint flags = 0;
 
 #	if BX_PLATFORM_RPI
-				BX_UNUSED(hasEglKhrCreateContext, hasEglKhrNoError);
+				BX_UNUSED(hasEglKhrCreateContext);
 #	else
 				if (hasEglKhrCreateContext)
 				{
@@ -578,11 +588,6 @@ WL_EGL_IMPORT
 
 					bx::write(&writer, EGLint(EGL_CONTEXT_MINOR_VERSION_KHR), bx::ErrorAssert{});
 					bx::write(&writer, EGLint(glVersion % 10), bx::ErrorAssert{});
-
-					flags |= BGFX_CONFIG_DEBUG && hasEglKhrNoError ? 0
-						| EGL_CONTEXT_FLAG_NO_ERROR_BIT_KHR
-						: 0
-						;
 
 					if (0 == ii)
 					{
@@ -634,9 +639,20 @@ WL_EGL_IMPORT
 		BX_TRACE("GLContext::destroy()");
 		if (NULL != m_display)
 		{
-			EGL_CHECK(eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) );
-			EGL_CHECK(eglDestroyContext(m_display, m_context) );
-			EGL_CHECK(eglDestroySurface(m_display, m_surface) );
+#	if BX_PLATFORM_LINUX
+			if (m_contextLost)
+			{
+				eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+				eglDestroyContext(m_display, m_context);
+				eglDestroySurface(m_display, m_surface);
+			}
+			else
+#	endif
+			{
+				EGL_CHECK(eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) );
+				EGL_CHECK(eglDestroyContext(m_display, m_context) );
+				EGL_CHECK(eglDestroySurface(m_display, m_surface) );
+			}
 
 #	if BX_PLATFORM_LINUX
 			if (m_eglWindow)
@@ -746,6 +762,9 @@ WL_EGL_IMPORT
 		{
 			makeCurrent(NULL);
 		}
+#if BX_PLATFORM_LINUX
+		_swapChain->m_contextLost = m_contextLost;
+#endif
 		bx::deleteObject(g_allocator, _swapChain);
 	}
 
@@ -782,6 +801,9 @@ WL_EGL_IMPORT
 
 			BGFX_FATAL(EGL_TRUE == madeCurrent, Fatal::UnableToInitialize, "eglMakeCurrent failed: 0x%x", eglGetError() );
 			m_current = _swapChain;
+#if BX_PLATFORM_LINUX
+			recordEglGlState("make-current", eglGetCurrentContext(), contextFor(_swapChain), 0);
+#endif
 
 			// eglSwapInterval is per-surface, so re-apply the cached interval every time a
 			// different surface becomes current. Without this, secondary swap chains keep
@@ -792,6 +814,44 @@ WL_EGL_IMPORT
 			}
 		}
 	}
+
+#if BX_PLATFORM_LINUX
+	void GlContext::abandon()
+	{
+		m_contextLost = true;
+		m_current = NULL;
+	}
+	int32_t GlContext::swapStatus(SwapChainGL* _swapChain)
+	{
+		makeCurrent(_swapChain);
+		if (NULL == m_display)
+		{
+			return EGL_SUCCESS;
+		}
+		const EGLSurface surface = NULL == _swapChain ? m_surface : _swapChain->m_surface;
+		if (EGL_TRUE == eglSwapBuffers(m_display, surface) )
+		{
+			return EGL_SUCCESS;
+		}
+		const EGLint error = eglGetError();
+		return EGL_SUCCESS != error ? error : EGL_BAD_SURFACE;
+	}
+
+	void* GlContext::currentContext() const
+	{
+		return eglGetCurrentContext();
+	}
+
+	void* GlContext::contextFor(const SwapChainGL* _swapChain) const
+	{
+		return NULL == _swapChain ? m_context : _swapChain->m_context;
+	}
+
+	uintptr_t GlContext::nativeWindowFor(const SwapChainGL* _swapChain) const
+	{
+		return NULL == _swapChain ? 0 : uintptr_t(_swapChain->m_nwh);
+	}
+#endif
 
 	void GlContext::import()
 	{

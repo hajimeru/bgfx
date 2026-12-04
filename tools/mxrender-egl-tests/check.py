@@ -26,6 +26,15 @@ for case in cases:
     env = dict(os.environ)
     if case.startswith(("resize", "screenshot", "msaa", "last-msaa-blit")):
         env["LD_PRELOAD"] = str(output / "trace.so")
+    if case.startswith("fault-"):
+        env["LD_PRELOAD"] = str(output / "fault.so")
+        env.pop("MXR_EGL_TEST_FAULT", None)
+        if case != "fault-control":
+            env["MXR_EGL_TEST_FAULT"] = case.split("-")[1]
+        if case.endswith("-repeat"):
+            env["MXR_EGL_TEST_REPEAT"] = "1"
+        if case.endswith("-strict"):
+            env["BGFX_EGL_GL_STRICT"] = "1"
     try:
         result = subprocess.run(
             [output / "probe", case], cwd=directory, env=env, timeout=12,
@@ -33,14 +42,65 @@ for case in cases:
         )
         log = result.stdout.decode(errors="replace")
         (directory / "probe.log").write_text(log)
+        if case == "fault-init":
+            assert result.returncode == 0 and "CHECK failed init returned to caller" in log, "init did not return safely"
+            assert "EGL GL fault" in log and "action=reject-initialization" in log
+            print(f"PASS {case}")
+            continue
         assert "CHECK main" in log, "failed to initialize OpenGL/EGL"
         data = log.split("CHECK main", 1)[1]
+        if case.endswith("-strict"):
+            assert result.returncode != 0 and "BGFX FATAL" in data and "GL_INVALID_OPERATION" in data
+            print(f"PASS {case}")
+            continue
         assert result.returncode == 0, next(
             (line for line in data.splitlines() if "BGFX FATAL" in line or line.startswith(("CHECK resolved pixel", "CHECK conditional draws"))),
             f"process exited {result.returncode}",
         )
         assert "CHECK finished" in data
-        assert "GL_INVALID_" not in data and "GL_FRAMEBUFFER_INCOMPLETE" not in data
+        if case.startswith("fault-"):
+            a, b = re.search(r"FAULT windows A=(\d+) B=(\d+)", data).groups()
+            first_frame = set(re.findall(r"FAULT present frame=1 window=(\d+)", data))
+            if case in ("fault-control", "fault-query", "fault-timer"):
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
+                if case != "fault-control":
+                    assert "FAULT injected" in data and "EGL GL fault" in data
+                    assert "action=drop-query" in data
+            elif case == "fault-lost":
+                assert "FAULT injected operation=lost" in data
+                assert "action=retire-device" in data
+                assert "CHECK device-lost fallback is Noop" in data
+                assert not re.search(r"FAULT present frame=[2-4] window=", data)
+            elif case == "fault-present":
+                assert "FAULT injected operation=present" in data
+                assert "action=skip-present" in data and "action=resume-present" in data
+                assert a not in first_frame and b in first_frame
+                assert re.search(rf"FAULT present frame=[2-4] window={a}", data)
+            else:
+                assert "FAULT injected" in data
+                assert "EGL GL fault" in data
+                assert not (directory / "fault-a.tga").exists()
+                if case in ("fault-bind", "fault-draw", "fault-bind-repeat", "fault-read"):
+                    assert re.search(rf"NOTICE .*window={a} generation=[1-9]\d* shot=fault-a", data)
+                if case.startswith(("fault-bind", "fault-draw")):
+                    assert a not in first_frame
+                    if case.endswith("-repeat"):
+                        assert data.count("FAULT injected") == 3
+                        assert "action=pause-window-until-recreated" in data
+                        assert not re.search(rf"FAULT present frame=[2-4] window={a}", data)
+                    else:
+                        assert re.search(rf"FAULT present frame=[2-4] window={a}", data)
+                if case == "fault-pending":
+                    assert "origin=pending phase=submit-entry" in data
+                if case not in ("fault-pre", "fault-pending", "fault-resolve", "fault-main"):
+                    assert b in first_frame
+                    assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                else:
+                    assert a not in first_frame and b not in first_frame
+                    assert re.search(rf"FAULT present frame=[2-4] window={b}", data)
+        else:
+            assert "GL_INVALID_" not in data and "GL_FRAMEBUFFER_INCOMPLETE" not in data
         main = re.search(r"^ context=(\S+)", data)[1]
         for context, fbo in re.findall(r"PROBE FBO (?:gen|bind|delete) context=(\S+) id=(\d+)", data):
             assert context == main, f"FBO {fbo} used in {context}, expected {main}"
