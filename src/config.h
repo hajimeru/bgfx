@@ -562,16 +562,6 @@ static_assert(BGFX_CONFIG_MAX_VERTEX_STREAMS < 32, "Must be less than 32!");
 #	define BGFX_CONFIG_PROFILER 0
 #endif // BGFX_CONFIG_PROFILER
 
-/// File path for RenderDoc capture log output. Default is "temp/bgfx".
-#ifndef BGFX_CONFIG_RENDERDOC_LOG_FILEPATH
-#	define BGFX_CONFIG_RENDERDOC_LOG_FILEPATH "temp/bgfx"
-#endif // BGFX_CONFIG_RENDERDOC_LOG_FILEPATH
-
-/// Key(s) to trigger a RenderDoc capture. Default is F11.
-#ifndef BGFX_CONFIG_RENDERDOC_CAPTURE_KEYS
-#	define BGFX_CONFIG_RENDERDOC_CAPTURE_KEYS { eRENDERDOC_Key_F11 }
-#endif // BGFX_CONFIG_RENDERDOC_CAPTURE_KEYS
-
 /// Timeout in milliseconds for the API/render thread semaphore wait.
 /// Default is 5000 ms. If the wait times out, it typically indicates a
 /// deadlock or the other thread has stalled.

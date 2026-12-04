@@ -62,18 +62,7 @@ namespace bgfx
 			if (NULL != RENDERDOC_GetAPI
 			&&  1 == RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_6_0, (void**)&s_renderDoc) )
 			{
-				s_renderDoc->SetCaptureFilePathTemplate(BGFX_CONFIG_RENDERDOC_LOG_FILEPATH);
-
-				s_renderDoc->SetFocusToggleKeys(NULL, 0);
-
-				RENDERDOC_InputButton captureKeys[] = BGFX_CONFIG_RENDERDOC_CAPTURE_KEYS;
-				s_renderDoc->SetCaptureKeys(captureKeys, BX_COUNTOF(captureKeys) );
-
-				s_renderDoc->SetCaptureOptionU32(eRENDERDOC_Option_AllowVSync,    1);
-				s_renderDoc->SetCaptureOptionU32(eRENDERDOC_Option_APIValidation, 0);
-
-				s_renderDoc->MaskOverlayBits(eRENDERDOC_Overlay_None, eRENDERDOC_Overlay_None);
-
+				// Keep RenderDoc's defaults and any settings supplied by its launcher.
 				s_renderDocDll = renderDocDll;
 			}
 			else

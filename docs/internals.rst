@@ -277,9 +277,8 @@ Debugging and profiling
 
 ``BGFX_CONFIG_PROFILER`` - Enable internal profiler instrumentation. When enabled, bgfx will emit profiler scopes for frame, submit, resource, and view operations. Default is 0.
 
-``BGFX_CONFIG_RENDERDOC_LOG_FILEPATH`` - File path for RenderDoc capture log output. Default is ``"temp/bgfx"``.
-
-``BGFX_CONFIG_RENDERDOC_CAPTURE_KEYS`` - Key(s) to trigger a RenderDoc capture. Default is ``{ eRENDERDOC_Key_F11 }``.
+RenderDoc uses its own overlay, hotkeys, capture path, and capture options. Its
+default capture hotkey is F12.
 
 Miscellaneous
 ^^^^^^^^^^^^^
