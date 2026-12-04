@@ -8498,6 +8498,7 @@ namespace bgfx { namespace gl
 
 			viewState.m_rect = _render->m_view[0].m_rect;
 			int32_t numItems = _render->m_numRenderItems;
+			bool eglWindowView = false;
 
 			for (int32_t item = 0; item < numItems;)
 			{
@@ -8541,7 +8542,12 @@ namespace bgfx { namespace gl
 					setViewType(view, "  ");
 					BGFX_GL_PROFILER_BEGIN(view, kColorView);
 
-					profiler.begin(view);
+					// The query pools belong to the main EGL context.
+					eglWindowView = BX_ENABLED(BGFX_USE_EGL)
+						&& isValid(fbh)
+						&& NULL != m_frameBuffers[fbh.idx].m_swapChain
+						;
+					profiler.begin(view, !eglWindowView);
 
 					viewState.m_rect = _render->m_view[view].m_rect;
 
@@ -8759,7 +8765,7 @@ namespace bgfx { namespace gl
 
 				const bool hasOcclusionQuery = 0 != (draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY);
 				{
-					const bool occluded = true
+					const bool occluded = !eglWindowView
 						&& isValid(draw.m_occlusionQuery)
 						&& !hasOcclusionQuery
 						&& !isVisible(_render, draw.m_occlusionQuery, 0 != (draw.m_submitFlags&BGFX_SUBMIT_INTERNAL_OCCLUSION_VISIBLE) )
@@ -9371,9 +9377,15 @@ namespace bgfx { namespace gl
 						uint32_t numPrimsRendered  = 0;
 						uint32_t numDrawIndirect   = 0;
 
-						if (hasOcclusionQuery)
+						const bool issueOcclusionQuery = hasOcclusionQuery && !eglWindowView;
+						if (issueOcclusionQuery)
 						{
 							m_occlusionQuery.begin(_render, draw.m_occlusionQuery);
+						}
+						else if (hasOcclusionQuery)
+						{
+							m_occlusionQuery.invalidate(draw.m_occlusionQuery);
+							_render->m_occlusion[draw.m_occlusionQuery.idx] = INT32_MIN;
 						}
 
 						if (isValid(draw.m_indirectBuffer) )
@@ -9527,7 +9539,7 @@ namespace bgfx { namespace gl
 							}
 						}
 
-						if (hasOcclusionQuery)
+						if (issueOcclusionQuery)
 						{
 							m_occlusionQuery.end();
 						}

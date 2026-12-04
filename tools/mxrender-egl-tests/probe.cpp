@@ -1,0 +1,187 @@
+#include <bgfx/bgfx.h>
+#include <X11/Xlib.h>
+#include <EGL/egl.h>
+#include <GL/glcorearb.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "vs_clear.bin.h"
+#include "fs_clear1.bin.h"
+
+static void phase(const char* name)
+{
+    std::fprintf(stderr, "CHECK %s context=%p\n", name, eglGetCurrentContext());
+}
+
+static void touch(bgfx::ViewId view, bgfx::FrameBufferHandle fb, uint16_t size, uint32_t color = 0x30c040ff)
+{
+    bgfx::setViewFrameBuffer(view, fb);
+    bgfx::setViewRect(view, 0, 0, size, size);
+    bgfx::setViewClear(view, BGFX_CLEAR_COLOR, color);
+    bgfx::touch(view);
+}
+
+int main(int argc, char** argv)
+{
+    if (argc != 2) return 2;
+    const char* mode = argv[1];
+    XInitThreads();
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return 3;
+    const Window root = DefaultRootWindow(display);
+    const Window anchor = XCreateSimpleWindow(display, root, 0, 0, 16, 16, 0, 0, 0);
+    const Window window = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    const Window second = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    XMapWindow(display, window);
+    XMapWindow(display, second);
+    XSync(display, False);
+
+    bgfx::renderFrame();
+    bgfx::Init init;
+    init.type = bgfx::RendererType::OpenGL;
+    init.fallback = false;
+    init.platformData.ndt = display;
+    init.platformData.nwh = reinterpret_cast<void*>(anchor);
+    init.resolution.width = 16;
+    init.resolution.height = 16;
+    if (std::strcmp(mode, "resize-flip-after") == 0)
+        init.resolution.reset |= BGFX_RESET_FLIP_AFTER_RENDER;
+    if (!bgfx::init(init)) return 4;
+    phase("main");
+    auto getString = reinterpret_cast<PFNGLGETSTRINGPROC>(eglGetProcAddress("glGetString"));
+    auto getInteger = reinterpret_cast<PFNGLGETINTEGERVPROC>(eglGetProcAddress("glGetIntegerv"));
+    GLint profile = 0;
+    getInteger(GL_CONTEXT_PROFILE_MASK, &profile);
+    std::fprintf(stderr, "CHECK GL version=%s renderer=%s profile=0x%x\n",
+                 getString(GL_VERSION), getString(GL_RENDERER), profile);
+    const auto windowFb = bgfx::createFrameBuffer(reinterpret_cast<void*>(window), 64, 64);
+    if (!bgfx::isValid(windowFb)) return 5;
+    const auto secondFb = bgfx::createFrameBuffer(reinterpret_cast<void*>(second), 64, 64);
+    if (!bgfx::isValid(secondFb)) return 5;
+    bgfx::FrameBufferHandle defaultFb = BGFX_INVALID_HANDLE;
+    const bool control = std::strstr(mode, "control") != nullptr;
+    const auto queryTarget = control ? defaultFb : windowFb;
+    const uint16_t querySize = control ? 16 : 64;
+
+    if (std::strncmp(mode, "resize", 6) == 0)
+    {
+        const auto original = bgfx::createFrameBuffer(64, 64, bgfx::TextureFormat::RGBA8);
+        if (!bgfx::isValid(original)) return 6;
+        touch(0, original, 64);
+        if (!control) touch(1, windowFb, 64);
+        bgfx::frame();
+        if (!control)
+        {
+            XResizeWindow(display, window, 96, 96);
+            XSync(display, False);
+        }
+        phase("resize-create-and-draw");
+        const auto resized = bgfx::createFrameBuffer(96, 96, bgfx::TextureFormat::RGBA8);
+        if (!bgfx::isValid(resized)) return 6;
+        touch(0, resized, 96);
+        bgfx::destroy(original);
+        bgfx::frame();
+        phase("resize-destroy");
+        bgfx::setViewFrameBuffer(0, defaultFb);
+        bgfx::destroy(resized);
+        bgfx::frame();
+    }
+    else if (std::strncmp(mode, "screenshot", 10) == 0)
+    {
+        phase("screenshot-create");
+        const auto target = bgfx::createFrameBuffer(32, 32, bgfx::TextureFormat::RGBA8);
+        if (!bgfx::isValid(target)) return 7;
+        touch(0, target, 32);
+        bgfx::frame();
+        bgfx::setViewFrameBuffer(0, defaultFb);
+        touch(1, windowFb, 64);
+        touch(2, secondFb, 64, 0xe04010ff);
+        phase("screenshot-and-destroy");
+        if (!control)
+        {
+            bgfx::requestScreenShot(windowFb, "window-shot");
+            bgfx::requestScreenShot(secondFb, "second-shot");
+        }
+        bgfx::destroy(target);
+        bgfx::frame();
+    }
+    else if (std::strcmp(mode, "msaa") == 0)
+    {
+        phase("msaa-main-then-window");
+        bgfx::reset(16, 16, BGFX_RESET_MSAA_X4);
+        touch(0, defaultFb, 16);
+        touch(1, windowFb, 64);
+        bgfx::frame();
+    }
+    else if (std::strncmp(mode, "timer", 5) == 0)
+    {
+        phase("timer-query");
+        bgfx::setDebug(BGFX_DEBUG_PROFILER);
+        for (int frame = 0; frame < 8; ++frame)
+        {
+            touch(0, defaultFb, 16);
+            touch(1, queryTarget, querySize);
+            bgfx::frame();
+        }
+        const auto* stats = bgfx::getStats();
+        bool windowStats = false;
+        for (uint16_t i = 0; i < stats->numViews; ++i)
+        {
+            const auto& view = stats->viewStats[i];
+            if (view.view == 1)
+            {
+                windowStats = view.cpuTimeBegin != 0 && view.cpuTimeEnd >= view.cpuTimeBegin;
+                if (!control && (view.gpuTimeBegin || view.gpuTimeEnd || view.gpuFrameNum)) return 13;
+            }
+        }
+        if (!windowStats) return 14;
+        bgfx::setDebug(BGFX_DEBUG_NONE);
+    }
+    else if (std::strncmp(mode, "occlusion", 9) == 0)
+    {
+        if (0 == (bgfx::getCaps()->supported & BGFX_CAPS_OCCLUSION_QUERY)) return 8;
+        bgfx::VertexLayout layout;
+        layout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
+        static const float vertices[] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
+        const auto buffer = bgfx::createVertexBuffer(bgfx::copy(vertices, sizeof(vertices)), layout);
+        const auto vs = bgfx::createShader(bgfx::copy(vs_clear_glsl, sizeof(vs_clear_glsl)));
+        const auto fs = bgfx::createShader(bgfx::copy(fs_clear1_glsl, sizeof(fs_clear1_glsl)));
+        const auto program = bgfx::createProgram(vs, fs, true);
+        const auto query = bgfx::createOcclusionQuery();
+        if (!bgfx::isValid(program) || !bgfx::isValid(query)) return 9;
+        phase("occlusion-query");
+        bgfx::setViewFrameBuffer(0, queryTarget);
+        bgfx::setViewRect(0, 0, 0, querySize, querySize);
+        bgfx::setVertexBuffer(0, buffer);
+        bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+        bgfx::submit(0, program, query);
+        bgfx::frame();
+        for (int frame = 0; frame < 6; ++frame)
+        {
+            touch(0, defaultFb, 16);
+            bgfx::frame();
+        }
+        const auto result = bgfx::getResult(query);
+        if (control == (result == bgfx::OcclusionQueryResult::NoResult)) return 15;
+        bgfx::destroy(query);
+        bgfx::destroy(buffer);
+        bgfx::destroy(program);
+    }
+    else return 10;
+
+    phase("cleanup");
+    bgfx::setViewFrameBuffer(0, defaultFb);
+    bgfx::setViewFrameBuffer(1, defaultFb);
+    bgfx::setViewFrameBuffer(2, defaultFb);
+    bgfx::destroy(windowFb);
+    bgfx::destroy(secondFb);
+    bgfx::frame();
+    bgfx::shutdown();
+    XDestroyWindow(display, second);
+    XDestroyWindow(display, window);
+    XDestroyWindow(display, anchor);
+    XCloseDisplay(display);
+    std::fprintf(stderr, "CHECK finished\n");
+}

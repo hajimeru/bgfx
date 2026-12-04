@@ -838,14 +838,15 @@ namespace bgfx
 			m_frame->m_perfStats.numViews = m_numViews;
 		}
 
-		void begin(uint16_t _view)
+		void begin(uint16_t _view, bool _withGpuQuery = true)
 		{
 			if (m_enabled)
 			{
 				ViewStats& viewStats   = m_frame->m_perfStats.viewStats[m_numViews];
 				viewStats.cpuTimeBegin = bx::getHPCounter();
 
-				m_queryIdx = m_gpuTimer.begin(_view, m_frame->m_frameNum);
+				m_queryIdx = _withGpuQuery ? m_gpuTimer.begin(_view, m_frame->m_frameNum) : UINT32_MAX;
+				m_viewActive = !_withGpuQuery || UINT32_MAX != m_queryIdx;
 
 				viewStats.view = ViewId(_view);
 				bx::strCopy(viewStats.name
@@ -857,20 +858,27 @@ namespace bgfx
 
 		void end()
 		{
-			if (m_enabled
-			&&  UINT32_MAX != m_queryIdx)
+			if (m_viewActive)
 			{
-				m_gpuTimer.end(m_queryIdx);
-
 				ViewStats& viewStats = m_frame->m_perfStats.viewStats[m_numViews];
-				const typename Ty::Result& result = m_gpuTimer.m_result[viewStats.view];
+				if (UINT32_MAX != m_queryIdx)
+				{
+					m_gpuTimer.end(m_queryIdx);
+					const typename Ty::Result& result = m_gpuTimer.m_result[viewStats.view];
+					viewStats.gpuTimeBegin = result.m_begin;
+					viewStats.gpuTimeEnd   = result.m_end;
+					viewStats.gpuFrameNum  = result.m_frameNum;
+				}
+				else
+				{
+					viewStats.gpuTimeBegin = 0;
+					viewStats.gpuTimeEnd   = 0;
+					viewStats.gpuFrameNum  = 0;
+				}
 
-				viewStats.cpuTimeEnd   = bx::getHPCounter();
-				viewStats.gpuTimeBegin = result.m_begin;
-				viewStats.gpuTimeEnd   = result.m_end;
-				viewStats.gpuFrameNum  = result.m_frameNum;
-
+				viewStats.cpuTimeEnd = bx::getHPCounter();
 				++m_numViews;
+				m_viewActive = false;
 				m_queryIdx = UINT32_MAX;
 			}
 		}
@@ -881,6 +889,7 @@ namespace bgfx
 		uint32_t m_queryIdx;
 		uint16_t m_numViews;
 		bool     m_enabled;
+		bool     m_viewActive = false;
 	};
 
 } // namespace bgfx
