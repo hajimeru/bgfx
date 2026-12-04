@@ -3080,11 +3080,7 @@ namespace bgfx { namespace gl
 						|| s_extension[Extension::OES_vertex_array_object].m_supported
 						);
 
-				if (m_vaoSupport)
-				{
-					GL_CHECK(glGenVertexArrays(1, &m_vao) );
-					GL_CHECK(glBindVertexArray(m_vao) );
-				}
+				createVertexArray(false);
 
 				m_samplerObjectSupport = false
 					|| m_gles3
@@ -3361,8 +3357,7 @@ namespace bgfx { namespace gl
 			if (m_vaoSupport)
 			{
 				GL_CHECK(glBindVertexArray(0) );
-				GL_CHECK(glDeleteVertexArrays(1, &m_vao) );
-				m_vao = 0;
+				destroyVertexArray();
 			}
 
 			captureFinish();
@@ -4065,6 +4060,41 @@ namespace bgfx { namespace gl
 			}
 		}
 
+		void createVertexArray(bool _swapChain)
+		{
+			if (m_vaoSupport)
+			{
+				GL_CHECK(glGenVertexArrays(1, &m_vao) );
+				GL_CHECK(glBindVertexArray(m_vao) );
+				m_vaoOnSwapChain = _swapChain;
+			}
+		}
+
+		void destroyVertexArray()
+		{
+			if (0 != m_vao)
+			{
+				GL_CHECK(glDeleteVertexArrays(1, &m_vao) );
+				m_vao = 0;
+			}
+			m_vaoOnSwapChain = false;
+		}
+
+		void restoreDefaultContext()
+		{
+			// Shared EGL contexts still have separate vertex array namespaces.
+			const bool replaceVao = m_vaoOnSwapChain;
+			if (replaceVao)
+			{
+				destroyVertexArray();
+			}
+			m_glctx.makeCurrent(NULL);
+			if (replaceVao)
+			{
+				createVertexArray(false);
+			}
+		}
+
 		uint32_t setFrameBuffer(FrameBufferHandle _fbh, uint32_t _height, uint16_t _discard = BGFX_CLEAR_NONE, bool _msaa = true)
 		{
 			resolveFrameBuffer(_fbh);
@@ -4081,7 +4111,9 @@ namespace bgfx { namespace gl
 				}
 			}
 
+			destroyVertexArray();
 			m_glctx.makeCurrent(NULL);
+			bool swapChain = false;
 
 			if (!isValid(_fbh) )
 			{
@@ -4096,6 +4128,7 @@ namespace bgfx { namespace gl
 				if (UINT16_MAX != frameBuffer.m_denseIdx)
 				{
 					m_glctx.makeCurrent(frameBuffer.m_swapChain);
+					swapChain = true;
 					GL_CHECK(glFrontFace(GL_CW) );
 
 					frameBuffer.m_needPresent = true;
@@ -4108,12 +4141,7 @@ namespace bgfx { namespace gl
 				}
 			}
 
-			if (0 != m_vao)
-			{
-				GL_CHECK(glDeleteVertexArrays(1, &m_vao) );
-				GL_CHECK(glGenVertexArrays(1, &m_vao) );
-				GL_CHECK(glBindVertexArray(m_vao) );
-			}
+			createVertexArray(swapChain);
 
 			if (m_srgbWriteControlSupport)
 			{
@@ -5079,6 +5107,7 @@ namespace bgfx { namespace gl
 		bool m_readBackSupported;
 		bool m_readBackFboSupported;
 		bool m_vaoSupport;
+		bool m_vaoOnSwapChain = false;
 		bool m_samplerObjectSupport;
 		bool m_shadowSamplersSupport;
 		bool m_srgbWriteControlSupport;
@@ -8354,7 +8383,7 @@ namespace bgfx { namespace gl
 			renderDocTriggerCapture();
 		}
 
-		m_glctx.makeCurrent(NULL);
+		restoreDefaultContext();
 
 		BGFX_GL_PROFILER_BEGIN_LITERAL("rendererSubmit", kColorView);
 
@@ -9551,7 +9580,7 @@ namespace bgfx { namespace gl
 
 		BGFX_GL_PROFILER_END();
 
-		m_glctx.makeCurrent(NULL);
+		restoreDefaultContext();
 		int64_t timeEnd = bx::getHPCounter();
 		int64_t frameTime = timeEnd - timeBegin;
 
