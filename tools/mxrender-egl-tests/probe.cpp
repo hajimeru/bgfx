@@ -62,7 +62,8 @@ int main(int argc, char** argv)
     init.platformData.nwh = reinterpret_cast<void*>(anchor);
     init.resolution.width = 16;
     init.resolution.height = 16;
-    if (std::strcmp(mode, "resize-flip-after") == 0 || std::strncmp(mode, "fault-", 6) == 0)
+    if (std::strcmp(mode, "resize-flip-after") == 0
+        || (std::strncmp(mode, "fault-", 6) == 0 && std::strcmp(mode, "fault-bind-flip-before") != 0))
         init.resolution.reset |= BGFX_RESET_FLIP_AFTER_RENDER;
     if (0 == std::strcmp(mode, "fault-init"))
     {

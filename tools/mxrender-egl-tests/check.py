@@ -36,6 +36,9 @@ for case in cases:
             env["MXR_EGL_TEST_REPEAT"] = "1"
         if case.endswith("-strict"):
             env["BGFX_EGL_GL_STRICT"] = "1"
+        if case.endswith("-precise"):
+            env["BGFX_EGL_GL_PRECHECK_VIEW"] = "1"
+            env["BGFX_EGL_GL_PRECHECK_WINDOW"] = "0"
     try:
         result = subprocess.run(
             [output / "probe", case], cwd=directory, env=env, timeout=12,
@@ -83,6 +86,14 @@ for case in cases:
                 assert "action=retire-device" in data
                 assert "CHECK device-lost fallback is Noop" in data
                 assert not re.search(r"FAULT present frame=[2-4] window=", data)
+            elif case == "fault-bind-flip-before":
+                assert "FAULT injected operation=bind" in data
+                assert "action=skip-window-output" in data
+                assert f"FAULT present frame=2 window={a}" not in data
+                assert f"FAULT present frame=2 window={b}" in data
+                assert f"FAULT present frame=3 window={a}" in data
+                assert not (directory / "fault-a.tga").exists()
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
             elif case == "fault-download":
                 assert "FAULT injected operation=download" in data
                 assert "operation=glGetTexImage" in data and "action=discard-readback" in data
@@ -134,6 +145,8 @@ for case in cases:
                 if case == "fault-pre":
                     assert "action=discard-readback" in data
                     assert re.search(r"NOTICE .*readback=0x[0-9a-f]+", data)
+                if case == "fault-bind-precise":
+                    assert "origin=call phase=window-view" in data
                 if case == "fault-pending":
                     assert "origin=pending phase=submit-entry" in data
                 if case not in ("fault-pre", "fault-pending", "fault-resolve", "fault-main", "fault-compute", "fault-copy"):
