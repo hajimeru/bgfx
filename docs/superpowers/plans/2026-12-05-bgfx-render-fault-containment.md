@@ -77,3 +77,10 @@
 - [ ] 跨上一轮政策的门槛。A 普通 GL 错误连续五帧，第六帧撤掉时自动恢复，B 逐帧呈现。A 的离屏目标失败时，独立 B 继续呈现；真正依赖无效输出的消费者被拦截。单独注入 eglSwapInterval 失败，验证已成功切换的 context 可继续绘制。EGL context 丢失仍走受控后端恢复。
 - [ ] 截图与读回始终有明确终态。Vulkan 分别验证创建、提交、设备丢失和窗口重建。运行时日志、原有 Query/FBO/VAO、MSAA、Qt OpenGL/Vulkan、Windows WGL 和 D3D11 回归通过。严格模式使用相同注入输入。
 - [ ] 用实装 Conan Debug 和 Release 分别运行现有 EGL 入口 tools/mxrender-egl-tests/run.sh <已安装包前缀> --recovery，追加本计划新增的用例。实际 Qt 产品分别链接两包验收。记录 revision、驱动、测试结果、B 的性能数据、未覆盖的平台和启用的兼容同步后备。
+
+## 验收记录
+
+- Conan Debug 和 Release 安装包各通过 57 项 EGL、14 项 Vulkan 故障用例及 7 项 Vulkan WSI 用例。WSI 用例使用 Khronos 验证层，支持呈现 fence 时窗口 A 重建期间没有调用整设备等待，B 在各用例均呈现 12 帧。
+- Qt 产品分别链接两个安装包通过持续故障、独立窗口穿插故障、交换间隔失败以及 Vulkan 截图和 resize。A 连续失败 120 帧后在第 121 帧恢复。纯 A 故障期间 B 每帧呈现，首错、重复汇总和恢复共享 fault 编号。
+- Windows MSVC x64 Release 通过 WGL、D3D11、Vulkan。WGL 和 Vulkan 双窗通过 resize 后截图尺寸和像素校验。
+- 真机设备重置、Wayland 与跨物理显示器移动未覆盖。设备丢失由注入验证。最终关闭仍需等待从未报告完成或设备丢失的呈现 fence。
