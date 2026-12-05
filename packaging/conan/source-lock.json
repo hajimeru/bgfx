@@ -95,6 +95,11 @@
       "description": "Contain rendering faults and retire Vulkan swapchains",
       "dependency": "bgfx",
       "commit": "8e83033759518734b8c2b08fd5cb81b7abba3d8e"
+    },
+    {
+      "description": "Recover EGL resource work and Vulkan window and buffer failures",
+      "dependency": "bgfx",
+      "commit": "8f17eff93026b0d497cf74b60d62ac32c02fa80a"
     }
   ]
 }

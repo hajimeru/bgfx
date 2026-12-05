@@ -30,7 +30,15 @@ The Linux Vulkan test harness uses Xvfb and can run with the Khronos validation 
 ```sh
 tools/mxrender-vulkan-tests/run.sh /path/to/installed/bgfx
 tools/mxrender-vulkan-tests/retirement.sh /path/to/installed/bgfx
+tools/mxrender-vulkan-tests/descriptor.sh /path/to/installed/bgfx
+tools/mxrender-vulkan-tests/buffer.sh /path/to/installed/bgfx
 ```
+
+The Qt Vulkan host uses `BGFX_HAS_WINDOW_FRAMEBUFFER_RESIZE` to resize the swapchain
+of an unchanged native window. Requests are validated against the window generation.
+For Linux EGL, `BGFX_HAS_EGL_WINDOW_CREATION_STATUS` enables generation-tagged
+window creation results. Ordinary failures binding the main context defer resource
+commands to a later frame and terminate readbacks for the skipped submission.
 
 Use Git, Python 3.12 or newer, Conan 2, and CMake. Use a Conan host profile
 that matches the compiler and architecture of your MxRender build. From the

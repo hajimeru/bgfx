@@ -17,7 +17,9 @@ if [ "${1:-}" = --recovery ]; then
         fault-label-pending fault-marker-strict fault-label-strict fault-timeralloc-strict fault-occalloc-strict \
         fault-pre fault-post fault-present fault-present-repeat fault-lost fault-lost-main fault-compute fault-resolve \
         fault-main fault-init fault-copy fault-rtt fault-shotbind fault-shotlost fault-download \
-        fault-bind-flip-before fault-bind-precise fault-bind-blit fault-interval fault-interval-resize fault-viewbind "$@"
+        fault-bind-flip-before fault-bind-precise fault-bind-blit fault-interval fault-interval-resize fault-viewbind \
+        fault-mainrestore fault-mainrestore-before fault-mainresources fault-mainshot fault-mainrestore-strict \
+        fault-sidesurface fault-sidecontext fault-sidebind fault-siderestore fault-sidesurface-strict "$@"
 fi
 
 gcc -shared -fPIC -O2 "$sources/trace.c" -o "$output/trace.so" -ldl -lEGL

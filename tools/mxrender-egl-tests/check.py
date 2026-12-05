@@ -87,7 +87,8 @@ for case in cases:
         assert "CHECK main" in log, "failed to initialize OpenGL/EGL"
         data = log.split("CHECK main", 1)[1]
         if case.endswith("-strict"):
-            assert result.returncode != 0 and "BGFX FATAL" in data and "GL_INVALID_OPERATION" in data
+            assert result.returncode != 0 and "BGFX FATAL" in data
+            assert ("EGL" in data if case in ("fault-mainrestore-strict", "fault-sidesurface-strict") else "GL_INVALID_OPERATION" in data)
             print(f"PASS {case}")
             continue
         assert result.returncode == 0, next(
@@ -159,6 +160,27 @@ for case in cases:
                 assert a in first_frame and b in first_frame
                 assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
                 assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+            elif case.startswith("fault-side"):
+                assert f"FAULT injected operation={case.split('-')[1]}" in data
+                assert "action=reject-window-create" in data
+                assert "action=retire-device" not in data
+                assert a not in first_frame
+                if case != "fault-siderestore":
+                    assert b in first_frame and tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                assert tga_center(directory / "side-restored.tga") == (48, 192, 64)
+                assert not (directory / "fault-a.tga").exists()
+                assert data.count("FAULT candidate-destroy surface") == (case != "fault-sidesurface")
+                assert data.count("FAULT candidate-destroy context") == (case in ("fault-sidebind", "fault-siderestore"))
+            elif case.startswith("fault-mainrestore") or case in ("fault-mainshot", "fault-mainresources"):
+                assert data.count("attempt=") == (8 if case == "fault-mainresources" else 2)
+                assert "action=retire-device" not in data, "temporary EGL main bind retired the renderer"
+                assert "action=resume-main-bind" in data
+                assert "CHECK main renderer frame=2 name=OpenGL" in data
+                assert tga_center(directory / "restored-a.tga") == (48, 192, 64)
+                assert tga_center(directory / "restored-b.tga") == (224, 64, 16)
+                assert len(re.findall(r"NOTICE .*readback=0x[0-9a-f]+", data)) == 1
+                if case == "fault-mainresources":
+                    assert "CHECK deferred upload completed once with original pixels" in data
             elif case in ("fault-main", "fault-resolve"):
                 assert "FAULT injected" in data and "action=skip-main-output" in data
                 assert a in first_frame and b in first_frame

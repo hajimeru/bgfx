@@ -87,7 +87,8 @@ int main(int argc, char** argv)
     init.resolution.width = 16;
     init.resolution.height = 16;
     if (std::strcmp(mode, "resize-flip-after") == 0
-        || (std::strncmp(mode, "fault-", 6) == 0 && std::strcmp(mode, "fault-bind-flip-before") != 0))
+        || (std::strncmp(mode, "fault-", 6) == 0 && std::strcmp(mode, "fault-bind-flip-before") != 0
+            && std::strcmp(mode, "fault-mainrestore-before") != 0))
         init.resolution.reset |= BGFX_RESET_FLIP_AFTER_RENDER;
     if (0 == std::strcmp(mode, "fault-init"))
     {
@@ -126,8 +127,10 @@ int main(int argc, char** argv)
     getInteger(GL_CONTEXT_PROFILE_MASK, &profile);
     std::fprintf(stderr, "CHECK GL version=%s renderer=%s profile=0x%x\n",
                  getString(GL_VERSION), getString(GL_RENDERER), profile);
-    const auto windowFb = bgfx::createFrameBuffer(reinterpret_cast<void*>(window), 64, 64);
-    if (!bgfx::isValid(windowFb)) return 5;
+    const bool sideCreate = 0 == std::strncmp(mode, "fault-side", 10);
+    auto windowFb = sideCreate ? bgfx::FrameBufferHandle{UINT16_MAX}
+        : bgfx::createFrameBuffer(reinterpret_cast<void*>(window), 64, 64);
+    if (!sideCreate && !bgfx::isValid(windowFb)) return 5;
     const auto secondFb = bgfx::createFrameBuffer(reinterpret_cast<void*>(second), 64, 64);
     if (!bgfx::isValid(secondFb)) return 5;
     bgfx::FrameBufferHandle defaultFb = BGFX_INVALID_HANDLE;
@@ -203,6 +206,8 @@ int main(int argc, char** argv)
         const bool testCopy = testRtt || unrelatedBlit || 0 == std::strcmp(mode, "fault-copy");
         const bool loseScreenshotContext = 0 == std::strcmp(mode, "fault-shotlost");
         const bool loseMain = 0 == std::strcmp(mode, "fault-lost-main");
+        const bool deferredUpload = 0 == std::strcmp(mode, "fault-mainresources");
+        const bool recoverMain = 0 == std::strncmp(mode, "fault-mainrestore", 17) || 0 == std::strcmp(mode, "fault-mainshot") || deferredUpload;
         const bool testMain = 0 == std::strcmp(mode, "fault-main") || loseMain;
         const bool testCompute = 0 == std::strcmp(mode, "fault-compute");
         bgfx::ProgramHandle compute = BGFX_INVALID_HANDLE;
@@ -266,7 +271,15 @@ int main(int argc, char** argv)
         bgfx::TextureHandle image = BGFX_INVALID_HANDLE;
         uint8_t pixels[16 * 16 * 4];
         std::memset(pixels, 0x5a, sizeof(pixels));
-        if (testDestroy || testCompute || testCopy)
+        uint8_t upload[sizeof(pixels)];
+        uint8_t borrowedUpload[sizeof(pixels)];
+        uint8_t uploadedPixels[sizeof(pixels)] = {};
+        std::memset(upload, 0x39, sizeof(upload));
+        std::memset(borrowedUpload, 0x6b, sizeof(borrowedUpload));
+        int uploaded = 0;
+        bgfx::TextureHandle deferredTexture = BGFX_INVALID_HANDLE;
+        bgfx::TextureHandle borrowedTexture = BGFX_INVALID_HANDLE;
+        if (testDestroy || testCompute || testCopy || recoverMain)
         {
             offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
             if (testCompute)
@@ -278,7 +291,7 @@ int main(int argc, char** argv)
             touch(0, offscreen, 16);
             bgfx::frame();
         }
-        if (testResource || testCopy || testDownload)
+        if (testResource || testCopy || testDownload || recoverMain)
         {
             staging = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
                                             BGFX_TEXTURE_READ_BACK | BGFX_TEXTURE_BLIT_DST);
@@ -286,12 +299,44 @@ int main(int argc, char** argv)
         }
         const bool repeat = nullptr != std::getenv("MXR_EGL_TEST_REPEAT");
         const auto sampler = bgfx::createUniform("s_faultInput", bgfx::UniformType::Sampler);
-        const int frames = timerPool ? 520 : occPool ? 260 : repeat ? 6 : 4;
+        const int frames = timerPool ? 520 : occPool ? 260 : repeat || deferredUpload ? 6 : 4;
         uint32_t lastArmedFrame = 0;
         for (int frame = 1; frame <= frames; ++frame)
         {
             const bool intervalResize = 0 == std::strcmp(mode, "fault-interval-resize");
-            mark((loseMain || testRtt || intervalResize) ? anchor : window, frame);
+            mark((loseMain || testRtt || intervalResize || recoverMain) ? anchor : window, frame);
+            if (sideCreate && (frame == 1 || frame == 2))
+                windowFb = bgfx::createFrameBuffer(reinterpret_cast<void*>(window), 64, 64);
+            if (sideCreate && frame == 2)
+                bgfx::requestScreenShot(windowFb, "side-restored");
+            if (recoverMain && frame == 1)
+            {
+                bgfx::readTexture(staging, pixels);
+                bgfx::destroy(offscreen);
+                offscreen = BGFX_INVALID_HANDLE;
+            }
+            if (deferredUpload && frame == 2)
+            {
+                const auto memory = bgfx::makeRef(upload, sizeof(upload), [](void*, void* count) { ++*static_cast<int*>(count); }, &uploaded);
+                deferredTexture = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8, 0, memory);
+                borrowedTexture = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8, 0,
+                                                        bgfx::makeRef(borrowedUpload, sizeof(borrowedUpload)));
+            }
+            if (deferredUpload && frame == 5)
+            {
+                bgfx::blit(0, staging, 0, 0, deferredTexture);
+                bgfx::readTexture(staging, uploadedPixels);
+            }
+            if (deferredUpload && frame == 6)
+            {
+                bgfx::blit(0, staging, 0, 0, borrowedTexture);
+                bgfx::readTexture(staging, uploadedPixels);
+            }
+            if (recoverMain && frame == (deferredUpload ? 5 : 2))
+            {
+                bgfx::requestScreenShot(windowFb, "restored-a");
+                bgfx::requestScreenShot(secondFb, "restored-b");
+            }
             if (intervalResize && frame == 1) bgfx::reset(16, 16, BGFX_RESET_VSYNC | BGFX_RESET_FLIP_AFTER_RENDER);
             if (0 == std::strcmp(mode, "fault-resolve"))
             {
@@ -383,7 +428,14 @@ int main(int argc, char** argv)
                 if (frame != 1) bgfx::requestScreenShot(secondFb, token);
                 if (frame == 6) bgfx::requestScreenShot(windowFb, "repeat-a-six");
             }
+            if (sideCreate && frame == 1)
+                bgfx::destroy(windowFb);
             lastArmedFrame = bgfx::frame();
+            if (deferredUpload && frame == 2 && uploaded != 0) return 40;
+            if (deferredUpload && frame == 4) std::memset(borrowedUpload, 0xa7, sizeof(borrowedUpload));
+            if (deferredUpload && frame == 5 && (uploaded != 1 || std::memcmp(upload, uploadedPixels, sizeof(upload)) != 0)) return 41;
+            if (recoverMain)
+                std::fprintf(stderr, "CHECK main renderer frame=%d name=%s\n", frame, bgfx::getRendererName(bgfx::getRendererType()));
             if (frame == 1 && (0 == std::strncmp(mode, "fault-lost", 10) || loseScreenshotContext))
             {
                 if (bgfx::getRendererType() != bgfx::RendererType::Noop) return 24;
@@ -391,6 +443,13 @@ int main(int argc, char** argv)
             }
         }
         mark(window, -1);
+        if (deferredUpload)
+        {
+            for (uint8_t value : uploadedPixels) if (value != 0x6b) return 42;
+            std::fprintf(stderr, "CHECK deferred upload completed once with original pixels\n");
+            bgfx::destroy(deferredTexture);
+            bgfx::destroy(borrowedTexture);
+        }
         if (timerAlloc || timerPool)
         {
             const bgfx::Stats* stats = bgfx::getStats();

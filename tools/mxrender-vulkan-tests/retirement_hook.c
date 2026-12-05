@@ -54,7 +54,12 @@ static VkResult create_hook(VkDevice d,const VkSwapchainCreateInfoKHR* ci,const 
 {
     VkResult r=create_chain(d,ci,ac,out);
     if (r==VK_SUCCESS && ((ci->oldSwapchain && ci->oldSwapchain==window_a)
-        || (frame==4 && getenv("RETIREMENT_SURFACE_LOST")))) { window_a=*out; surface_a=ci->surface; }
+        || (frame==4 && getenv("RETIREMENT_SURFACE_LOST"))))
+    {
+        window_a=*out; surface_a=ci->surface;
+        if (getenv("RETIREMENT_API_RESIZE"))
+            fprintf(stderr,"RET resize=%d extent=%ux%u\n",frame,ci->imageExtent.width,ci->imageExtent.height);
+    }
     return r;
 }
 static void destroy_hook(VkDevice d,VkSwapchainKHR chain,const VkAllocationCallbacks* ac)

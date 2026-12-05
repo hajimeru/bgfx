@@ -22,6 +22,7 @@ PATCHES = (
     "0009-Prefix-and-escape-BGFX-fallback-runtime-output.patch",
     "0010-Retain-context-addresses-and-mark-truncated-fallback-logs.patch",
     "0011-Contain-rendering-faults-and-retire-Vulkan-swapchains.patch",
+    "0012-Recover-EGL-resource-work-and-Vulkan-window-and-buffer-failures.patch",
 )
 
 

@@ -12,6 +12,9 @@ static void* (*real_dlsym)(void*, const char*);
 static PFNEGLCREATEWINDOWSURFACEPROC create_window_surface;
 static PFNEGLSWAPBUFFERSPROC swap_buffers;
 static PFNEGLMAKECURRENTPROC make_current;
+static PFNEGLCREATECONTEXTPROC create_context;
+static PFNEGLDESTROYCONTEXTPROC destroy_context;
+static PFNEGLDESTROYSURFACEPROC destroy_surface;
 static PFNEGLSWAPINTERVALPROC swap_interval;
 static PFNEGLGETERRORPROC egl_error;
 static PFNGLGENVERTEXARRAYSPROC gen_vertex_arrays;
@@ -44,12 +47,18 @@ static int extra_present_frame;
 static int armed_frame;
 static int previous_failure;
 static unsigned matching_bindings;
+static unsigned main_restore_attempts;
+static int main_screenshot_read;
+static int side_create_started;
+static EGLSurface side_candidate_surface;
+static EGLContext side_candidate_context;
 
 void mxrEglTestFrame(uintptr_t window, int frame)
 {
     target_window = window;
     armed_frame = frame;
     matching_bindings = 0;
+    main_restore_attempts = 0;
     if (frame == 1)
     {
         inject("pending", 0);
@@ -90,13 +99,63 @@ static int inject(const char* operation, int window_required)
 static EGLSurface tracked_surface(EGLDisplay display, EGLConfig config, EGLNativeWindowType window,
                                   const EGLint* attributes)
 {
+    const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame == 1 && operation && !strncmp(operation, "side", 4) && (uintptr_t)window == target_window)
+    {
+        side_create_started = 1;
+        if (!strcmp(operation, "sidesurface"))
+        {
+            simulated_egl_error = EGL_BAD_ALLOC;
+            fprintf(stderr, "FAULT injected operation=sidesurface frame=1 window=%lu\n", (unsigned long)target_window);
+            return EGL_NO_SURFACE;
+        }
+    }
     EGLSurface surface = create_window_surface(display, config, window, attributes);
+    if (armed_frame == 1 && side_create_started && (uintptr_t)window == target_window)
+        side_candidate_surface = surface;
     if (surface != EGL_NO_SURFACE && surface_count < sizeof(surfaces) / sizeof(surfaces[0]))
     {
         surfaces[surface_count].surface = surface;
         surfaces[surface_count++].window = window;
     }
     return surface;
+}
+
+static EGLContext tracked_create_context(EGLDisplay display, EGLConfig config, EGLContext share,
+                                         const EGLint* attributes)
+{
+    const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame == 1 && side_create_started && operation && !strcmp(operation, "sidecontext") && share != EGL_NO_CONTEXT)
+    {
+        side_create_started = 0;
+        simulated_egl_error = EGL_BAD_ALLOC;
+        fprintf(stderr, "FAULT injected operation=sidecontext frame=1 window=%lu\n", (unsigned long)target_window);
+        return EGL_NO_CONTEXT;
+    }
+    EGLContext context = create_context(display, config, share, attributes);
+    if (armed_frame == 1 && side_create_started && share != EGL_NO_CONTEXT)
+        side_candidate_context = context;
+    return context;
+}
+
+static EGLBoolean tracked_destroy_context(EGLDisplay display, EGLContext context)
+{
+    if (side_candidate_context != EGL_NO_CONTEXT && side_candidate_context == context)
+    {
+        fprintf(stderr, "FAULT candidate-destroy context\n");
+        side_candidate_context = EGL_NO_CONTEXT;
+    }
+    return destroy_context(display, context);
+}
+
+static EGLBoolean tracked_destroy_surface(EGLDisplay display, EGLSurface surface)
+{
+    if (side_candidate_surface != EGL_NO_SURFACE && side_candidate_surface == surface)
+    {
+        fprintf(stderr, "FAULT candidate-destroy surface\n");
+        side_candidate_surface = EGL_NO_SURFACE;
+    }
+    return destroy_surface(display, surface);
 }
 
 static EGLBoolean tracked_swap(EGLDisplay display, EGLSurface surface)
@@ -132,6 +191,25 @@ static EGLBoolean tracked_swap(EGLDisplay display, EGLSurface surface)
 static EGLBoolean tracked_make_current(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
     const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame == 1 && side_create_started && operation
+        && ((!strcmp(operation, "sidebind") && window_for(draw) == target_window)
+            || (!strcmp(operation, "siderestore") && window_for(draw) != target_window
+                && window_for(eglGetCurrentSurface(EGL_DRAW)) == target_window)))
+    {
+        side_create_started = 0;
+        simulated_egl_error = EGL_BAD_ACCESS;
+        fprintf(stderr, "FAULT injected operation=%s frame=1 window=%lu\n", operation, (unsigned long)target_window);
+        return EGL_FALSE;
+    }
+    if (armed_frame > 0 && armed_frame <= 4 && operation && window_for(draw) == target_window
+        && (!strcmp(operation, "mainresources") || (armed_frame == 1
+            && (!strcmp(operation, "mainrestore") || (!strcmp(operation, "mainshot") && main_screenshot_read))))
+        && main_restore_attempts < 2)
+    {
+        simulated_egl_error = EGL_BAD_ACCESS;
+        fprintf(stderr, "FAULT injected operation=%s frame=%d attempt=%u\n", operation, armed_frame, ++main_restore_attempts);
+        return EGL_FALSE;
+    }
     if (armed_frame == 1 && operation && window_for(draw) == target_window
         && (!strcmp(operation, "shotbind") || !strcmp(operation, "shotlost") || !strcmp(operation, "viewbind"))
         && ++matching_bindings == (!strcmp(operation, "viewbind") ? 1u : 2u))
@@ -174,6 +252,10 @@ static void fault_draw_instanced(GLenum mode, GLint first, GLsizei count, GLsize
 
 static void fault_read(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* data)
 {
+    const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame == 1 && operation && !strcmp(operation, "mainshot")
+        && 0 != window_for(eglGetCurrentSurface(EGL_DRAW)) && target_window != window_for(eglGetCurrentSurface(EGL_DRAW)))
+        main_screenshot_read = 1;
     if (!inject("read", 1)) read_pixels(x, y, width, height, format, type, data);
 }
 
@@ -325,6 +407,9 @@ void* dlsym(void* handle, const char* name)
     WRAP("eglSwapInterval", swap_interval, tracked_interval)
     WRAP("eglSwapBuffers", swap_buffers, tracked_swap)
     WRAP("eglMakeCurrent", make_current, tracked_make_current)
+    WRAP("eglCreateContext", create_context, tracked_create_context)
+    WRAP("eglDestroyContext", destroy_context, tracked_destroy_context)
+    WRAP("eglDestroySurface", destroy_surface, tracked_destroy_surface)
     WRAP("eglGetError", egl_error, fault_egl_error)
     WRAP("glGenVertexArrays", gen_vertex_arrays, fault_init)
     WRAP("glBindFramebuffer", bind_framebuffer, fault_bind)
