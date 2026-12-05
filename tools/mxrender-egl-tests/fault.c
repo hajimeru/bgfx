@@ -39,6 +39,8 @@ static int inject(const char* operation, int window_required);
 static struct { EGLSurface surface; EGLNativeWindowType window; } surfaces[16];
 static unsigned surface_count;
 static uintptr_t target_window;
+static uintptr_t extra_present_window;
+static int extra_present_frame;
 static int armed_frame;
 static int previous_failure;
 static unsigned matching_bindings;
@@ -53,6 +55,12 @@ void mxrEglTestFrame(uintptr_t window, int frame)
         inject("pending", 0);
         inject("labelpending", 0);
     }
+}
+
+void mxrEglTestOtherPresent(uintptr_t window, int frame)
+{
+    extra_present_window = window;
+    extra_present_frame = frame;
 }
 
 static uintptr_t window_for(EGLSurface surface)
@@ -94,6 +102,13 @@ static EGLSurface tracked_surface(EGLDisplay display, EGLConfig config, EGLNativ
 static EGLBoolean tracked_swap(EGLDisplay display, EGLSurface surface)
 {
     const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (extra_present_window && armed_frame == extra_present_frame && window_for(surface) == extra_present_window)
+    {
+        fprintf(stderr, "FAULT injected operation=secondary-present frame=%d window=%lu\n",
+                armed_frame, (unsigned long)extra_present_window);
+        extra_present_window = 0;
+        return swap_buffers(EGL_NO_DISPLAY, surface);
+    }
     const int repeated_present = getenv("MXR_EGL_TEST_REPEAT") && armed_frame > 0 && armed_frame <= 5;
     if ((armed_frame == 1 || repeated_present) && operation && window_for(surface) == target_window)
     {
