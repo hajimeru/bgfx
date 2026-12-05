@@ -653,6 +653,16 @@ namespace bgfx
 		}
 	}
 
+	void notifyScreenshotFailure(FrameBufferHandle _handle, const char* _token)
+	{
+		notifyOpenGLFault({ OpenGLFaultAction::FailScreenshot, 0, 0, kInvalidHandle, _handle.idx, 0, 0, _token, NULL });
+	}
+
+	void notifyReadbackFailure(const void* _data)
+	{
+		notifyOpenGLFault({ OpenGLFaultAction::FailReadback, 0, 0, kInvalidHandle, kInvalidHandle, 0, 0, NULL, _data });
+	}
+
 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...)
 	{
 		va_list argList;
@@ -2972,6 +2982,10 @@ namespace bgfx
 	{
 		if (m_renderCtx->isDeviceRemoved() )
 		{
+			if (RendererType::Vulkan == g_caps.rendererType)
+			{
+				notifyOpenGLFault({ OpenGLFaultAction::RetireDevice, 0, 0, kInvalidHandle, kInvalidHandle, 0, 0, NULL, NULL });
+			}
 			rendererDestroy(m_renderCtx);
 
 			Init init;
@@ -3031,12 +3045,15 @@ namespace bgfx
 					BGFX_PROFILER_SCOPE("bgfx/Render submit", kColorSubmit);
 					m_renderCtx->submit(m_render, m_clearQuad, m_mipGen, m_textVideoMemBlitter);
 					m_flipped = false;
+					if (RendererType::Vulkan == g_caps.rendererType
 #if BX_PLATFORM_LINUX
-					if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
+					||  RendererType::OpenGL == g_caps.rendererType
+					||  RendererType::OpenGLES == g_caps.rendererType
+#endif
+					   )
 					{
 						retireRemovedRenderer();
 					}
-#endif
 				}
 
 				{
@@ -3045,12 +3062,15 @@ namespace bgfx
 					{
 						const ScreenShot& screenShot = m_render->m_screenShot[ii];
 						m_renderCtx->requestScreenShot(screenShot.handle, screenShot.filePath.getCPtr() );
+						if (RendererType::Vulkan == g_caps.rendererType
 #if BX_PLATFORM_LINUX
-						if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
+						||  RendererType::OpenGL == g_caps.rendererType
+						||  RendererType::OpenGLES == g_caps.rendererType
+#endif
+						   )
 						{
 							retireRemovedRenderer();
 						}
-#endif
 					}
 				}
 			}
@@ -3499,6 +3519,10 @@ namespace bgfx
 
 		do
 		{
+			if (m_rendererInitialized && RendererType::Vulkan == g_caps.rendererType)
+			{
+				retireRemovedRenderer();
+			}
 			uint8_t command;
 			_cmdbuf.read(command);
 
@@ -3893,6 +3917,17 @@ namespace bgfx
 					_cmdbuf.read(mip);
 
 					m_renderCtx->readTexture(handle, data, layer, mip);
+				}
+				break;
+
+			case CommandBuffer::RejectScreenShot:
+				{
+					FrameBufferHandle handle;
+					_cmdbuf.read(handle);
+					uint16_t length;
+					_cmdbuf.read(length);
+					const char* token = reinterpret_cast<const char*>(_cmdbuf.skip(length) );
+					notifyScreenshotFailure(handle, token);
 				}
 				break;
 

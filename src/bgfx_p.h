@@ -75,6 +75,8 @@ namespace bgfx
 
 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...);
 	void notifyOpenGLFault(const OpenGLFault& _fault);
+	void notifyScreenshotFailure(FrameBufferHandle _handle, const char* _token);
+	void notifyReadbackFailure(const void* _data);
 
 	inline bool operator==(const VertexLayoutHandle& _lhs, const VertexLayoutHandle& _rhs) { return _lhs.idx == _rhs.idx; }
 	inline bool operator==(const UniformHandle& _lhs,    const UniformHandle&    _rhs) { return _lhs.idx == _rhs.idx; }
@@ -1097,6 +1099,7 @@ namespace bgfx
 			DestroyFrameBuffer,
 			DestroyUniform,
 			ReadTexture,
+			RejectScreenShot,
 		};
 
 		void resize(uint32_t _capacity = 0)
@@ -6612,14 +6615,9 @@ namespace bgfx
 				if (!fbr.m_window)
 				{
 					BX_TRACE("requestScreenShot can be done only for window frame buffer handles (handle: %d).", _handle.idx);
+					rejectScreenShot(_handle, _filePath);
 					return;
 				}
-			}
-
-			if (m_submit->m_numScreenShots >= BGFX_CONFIG_MAX_SCREENSHOTS)
-			{
-				BX_TRACE("Only %d screenshots can be requested.", BGFX_CONFIG_MAX_SCREENSHOTS);
-				return;
 			}
 
 			for (uint8_t ii = 0, num = m_submit->m_numScreenShots; ii < num; ++ii)
@@ -6628,13 +6626,33 @@ namespace bgfx
 				if (screenShot.handle.idx == _handle.idx)
 				{
 					BX_TRACE("Already requested screenshot on handle %d.", _handle.idx);
+					if (0 != bx::strCmp(screenShot.filePath.getCPtr(), _filePath) )
+					{
+						rejectScreenShot(_handle, _filePath);
+					}
 					return;
 				}
+			}
+
+			if (m_submit->m_numScreenShots >= BGFX_CONFIG_MAX_SCREENSHOTS)
+			{
+				BX_TRACE("Only %d screenshots can be requested.", BGFX_CONFIG_MAX_SCREENSHOTS);
+				rejectScreenShot(_handle, _filePath);
+				return;
 			}
 
 			ScreenShot& screenShot = m_submit->m_screenShot[m_submit->m_numScreenShots++];
 			screenShot.handle = _handle;
 			screenShot.filePath.set(_filePath);
+		}
+
+		void rejectScreenShot(FrameBufferHandle _handle, const char* _filePath)
+		{
+			bx::FilePath path;
+			path.set(_filePath);
+			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::RejectScreenShot);
+			cmdbuf.write(_handle);
+			cmdbuf.write(bx::StringView(path.getCPtr() ) );
 		}
 
 		BGFX_API_FUNC(void setPaletteColor(uint8_t _index, const float _rgba[4]) )

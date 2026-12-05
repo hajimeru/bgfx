@@ -175,6 +175,7 @@
 			VK_IMPORT_DEVICE_FUNC(false, vkQueueWaitIdle);                            \
 			VK_IMPORT_DEVICE_FUNC(false, vkDeviceWaitIdle);                           \
 			VK_IMPORT_DEVICE_FUNC(false, vkWaitForFences);                            \
+			VK_IMPORT_DEVICE_FUNC(false, vkGetFenceStatus);                           \
 			VK_IMPORT_DEVICE_FUNC(false, vkBeginCommandBuffer);                       \
 			VK_IMPORT_DEVICE_FUNC(false, vkEndCommandBuffer);                         \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdPipelineBarrier);                       \
@@ -683,7 +684,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		void destroy();
 		uint32_t pitch(uint8_t _mip = 0) const;
 		void copyImageToBuffer(VkCommandBuffer _commandBuffer, VkBuffer _buffer, VkImageLayout _layout, VkImageAspectFlags _aspect, uint16_t _layer = 0, uint8_t _mip = 0) const;
-		void readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip = 0) const;
+		VkResult readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip = 0) const;
 
 		VkImage  m_image;
 		uint32_t m_width;
@@ -767,11 +768,24 @@ VK_DESTROY_FUNC(DescriptorSet);
 	struct SwapChainVK
 	{
 		SwapChainVK()
-			: m_nwh(NULL)
+			: m_sci{}
+			, m_nwh(NULL)
+			, m_surface(VK_NULL_HANDLE)
 			, m_swapChain(VK_NULL_HANDLE)
+			, m_oldSwapChain(VK_NULL_HANDLE)
+			, m_numSwapChainImages(0)
+			, m_backBufferColorImage{}
+			, m_backBufferColorImageView{}
+			, m_backBufferFrameBuffer{}
+			, m_backBufferFence{}
+			, m_backBufferColorIdx(0)
+			, m_presentDoneSemaphore{}
+			, m_renderDoneSemaphore{}
 			, m_lastImageRenderedSemaphore(VK_NULL_HANDLE)
 			, m_lastImageAcquiredSemaphore(VK_NULL_HANDLE)
 			, m_needPresent(false)
+			, m_needToRecreateSwapchain(false)
+			, m_needToRecreateSurface(false)
 			, m_backBufferDepthStencilImageView(VK_NULL_HANDLE)
 			, m_backBufferColorMsaaImageView(VK_NULL_HANDLE)
 		{
@@ -781,7 +795,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		void destroy();
 
-		void update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution);
+		VkResult update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution);
 
 		VkResult createSurface();
 		VkResult createSwapChain();
@@ -790,6 +804,27 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		void releaseSurface();
 		void releaseSwapChain();
+		void releaseOldSwapChain();
+		bool collectRetired(bool _wait);
+		VkResult getPresentFence(VkFence& _fence);
+
+		struct RetiredPresentation
+		{
+			VkSwapchainKHR swapchain;
+			VkSemaphore semaphores[kMaxBackBuffers];
+			stl::vector<VkFence> fences;
+			bool reportedWaitFailure = false;
+		};
+		struct RetiredWindow
+		{
+			VkSurfaceKHR surface;
+			stl::vector<RetiredPresentation> generations;
+		};
+		static bool collectGenerations(stl::vector<RetiredPresentation>& _generations, VkSwapchainKHR _kept, bool _wait);
+		static void collectWindows(bool _shutdown);
+		stl::vector<VkFence> m_presentFences;
+		stl::vector<RetiredPresentation> m_retired;
+		uint32_t m_compatibilityWaits = 0;
 		void releaseAttachments();
 		void releaseFrameBuffer();
 
@@ -817,6 +852,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		VkSurfaceKHR   m_surface;
 		VkSwapchainKHR m_swapChain;
+		VkSwapchainKHR m_oldSwapChain;
 		uint32_t       m_numSwapChainImages;
 		VkImageLayout  m_backBufferColorImageLayout[kMaxBackBuffers];
 		VkImage        m_backBufferColorImage[kMaxBackBuffers];
@@ -915,7 +951,8 @@ VK_DESTROY_FUNC(DescriptorSet);
 		VkResult alloc(VkCommandBuffer* _outCommandBuffer);
 		void addWaitSemaphore(VkSemaphore _semaphore, VkPipelineStageFlags _waitStage);
 		void addSwapChain(SwapChainVK& _swapChain);
-		void kick(bool _wait = false);
+		VkResult kick(bool _wait = false);
+		VkResult fail(const char* _operation, VkResult _result);
 		void finish(bool _finishAll = false);
 
 		void release(uint64_t _handle, VkObjectType _type);
@@ -933,8 +970,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		VkCommandBuffer m_activeCommandBuffer;
 
-		VkFence m_currentFence;
-		VkFence m_completedFence;
+		VkResult m_result = VK_SUCCESS;
 
 		uint64_t m_submitted;
 
@@ -943,6 +979,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 			VkCommandPool m_commandPool = VK_NULL_HANDLE;
 			VkCommandBuffer m_commandBuffer = VK_NULL_HANDLE;
 			VkFence m_fence = VK_NULL_HANDLE;
+			bool m_pending = false;
 		};
 
 		CommandList m_commandList[BGFX_CONFIG_MAX_FRAME_LATENCY];
@@ -952,6 +989,13 @@ VK_DESTROY_FUNC(DescriptorSet);
 		VkPipelineStageFlags m_waitSemaphoreStages[BGFX_CONFIG_MAX_FRAME_BUFFERS];
 		uint32_t             m_numSignalSemaphores;
 		VkSemaphore          m_signalSemaphores[BGFX_CONFIG_MAX_FRAME_BUFFERS];
+		uint32_t             m_numSwapChains = 0;
+		struct SubmittedImage
+		{
+			SwapChainVK* m_swapChain;
+			uint32_t m_image;
+		};
+		SubmittedImage m_swapChains[BGFX_CONFIG_MAX_FRAME_BUFFERS];
 
 		struct Resource
 		{

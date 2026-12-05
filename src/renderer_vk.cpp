@@ -1852,6 +1852,8 @@ VK_IMPORT_INSTANCE
 					&& swapchainMaintenance1Features.swapchainMaintenance1
 					;
 
+				m_presentFenceSupported = m_swapchainMaintenance1Supported;
+
 				const bool indirectDrawSupport = true
 					&& m_deviceFeatures.multiDrawIndirect
 					&& m_deviceFeatures.drawIndirectFirstInstance
@@ -2442,7 +2444,15 @@ VK_IMPORT_DEVICE
 
 		void shutdown()
 		{
-			VK_CHECK(vkDeviceWaitIdle(m_device) );
+			m_shuttingDown = true;
+			if (VK_ERROR_DEVICE_LOST != m_cmd.m_result)
+			{
+				const VkResult result = vkDeviceWaitIdle(m_device);
+				if (VK_SUCCESS != result)
+				{
+					m_cmd.fail("vkDeviceWaitIdle", result);
+				}
+			}
 
 			if (m_timerQuerySupport)
 			{
@@ -2493,6 +2503,7 @@ VK_IMPORT_DEVICE
 			}
 
 			m_backBuffer.destroy();
+			SwapChainVK::collectWindows(true);
 
 			m_cmd.shutdown();
 
@@ -2544,14 +2555,15 @@ VK_IMPORT_DEVICE
 
 		bool isDeviceRemoved() override
 		{
-			return false;
+			return VK_SUCCESS != m_cmd.m_result;
 		}
 
 		void flip() override
 		{
 			int64_t start = bx::getHPCounter();
+			SwapChainVK::collectWindows(false);
 
-			for (uint16_t ii = 0; ii < m_numWindows; ++ii)
+			for (uint16_t ii = 0; ii < m_numWindows && !isDeviceRemoved(); ++ii)
 			{
 				FrameBufferVK& fb = isValid(m_windows[ii])
 					? m_frameBuffers[m_windows[ii].idx]
@@ -2673,7 +2685,11 @@ VK_IMPORT_DEVICE
 
 			DeviceMemoryAllocationVK stagingMemory;
 			VkBuffer stagingBuffer;
-			VK_CHECK(createReadbackBuffer(size, &stagingBuffer, &stagingMemory) );
+			if (VK_SUCCESS != checkReadback("createReadbackBuffer (texture)", createReadbackBuffer(size, &stagingBuffer, &stagingMemory) ) )
+			{
+				notifyReadbackFailure(_data);
+				return;
+			}
 
 			texture.m_readback.copyImageToBuffer(
 				  m_commandBuffer
@@ -2684,9 +2700,18 @@ VK_IMPORT_DEVICE
 				, _mip
 				);
 
-			kick(true);
+			if (!kick(true) )
+			{
+				release(stagingBuffer);
+				recycleMemory(stagingMemory);
+				notifyReadbackFailure(_data);
+				return;
+			}
 
-			texture.m_readback.readback(stagingMemory.mem, stagingMemory.offset, _data, _mip);
+			if (VK_SUCCESS != checkReadback("readback (texture)", texture.m_readback.readback(stagingMemory.mem, stagingMemory.offset, _data, _mip) ) )
+			{
+				notifyReadbackFailure(_data);
+			}
 
 			vkDestroy(stagingBuffer);
 			recycleMemory(stagingMemory);
@@ -2751,12 +2776,20 @@ VK_IMPORT_DEVICE
 				&&  m_frameBuffers[handle.idx].m_nwh == _nwh)
 				{
 					destroyFrameBuffer(handle);
+					if (isDeviceRemoved() )
+					{
+						return;
+					}
 				}
 			}
 
 			uint16_t denseIdx = m_numWindows++;
 			m_windows[denseIdx] = _handle;
-			VK_CHECK(m_frameBuffers[_handle.idx].create(denseIdx, _nwh, _width, _height, _format, _depthFormat) );
+			const VkResult result = m_frameBuffers[_handle.idx].create(denseIdx, _nwh, _width, _height, _format, _depthFormat);
+			if (VK_SUCCESS != result)
+			{
+				BX_TRACE("Vulkan window framebuffer %u unavailable: %d: %s.", _handle.idx, result, getName(result) );
+			}
 		}
 
 		void destroyFrameBuffer(FrameBufferHandle _handle) override
@@ -2816,6 +2849,7 @@ VK_IMPORT_DEVICE
 			if (!isSwapChainReadable(swapChain) )
 			{
 				BX_TRACE("Unable to capture screenshot %s.", _filePath);
+				notifyScreenshotFailure(_fbh, _filePath);
 				return;
 			}
 
@@ -2839,11 +2873,23 @@ VK_IMPORT_DEVICE
 
 			DeviceMemoryAllocationVK stagingMemory;
 			VkBuffer stagingBuffer;
-			VK_CHECK(createReadbackBuffer(size, &stagingBuffer, &stagingMemory) );
+			if (0 == size
+			||  VK_SUCCESS != checkReadback("createReadbackBuffer (screenshot)", createReadbackBuffer(size, &stagingBuffer, &stagingMemory) ) )
+			{
+				notifyScreenshotFailure(_fbh, _filePath);
+				return;
+			}
 
-			readSwapChain(swapChain, stagingBuffer, stagingMemory, callback, _filePath);
+			if (readSwapChain(swapChain, stagingBuffer, stagingMemory, callback, _filePath) )
+			{
+				vkDestroy(stagingBuffer);
+			}
+			else
+			{
+				release(stagingBuffer);
+				notifyScreenshotFailure(_fbh, _filePath);
+			}
 
-			vkDestroy(stagingBuffer);
 			recycleMemory(stagingMemory);
 		}
 
@@ -3195,6 +3241,10 @@ VK_IMPORT_DEVICE
 				preReset();
 
 				m_backBuffer.update(m_commandBuffer, m_resolution);
+				if (isDeviceRemoved() )
+				{
+					return true;
+				}
 				// Update the resolution again here, as the actual width and height
 				// is now final (as it was potentially clamped by the Vulkan driver).
 				m_resolution.width = m_backBuffer.m_width;
@@ -3214,6 +3264,10 @@ VK_IMPORT_DEVICE
 					fbResolution.width  = fb.m_width;
 					fbResolution.height = fb.m_height;
 					fb.update(m_commandBuffer, fbResolution);
+					if (isDeviceRemoved() )
+					{
+						return true;
+					}
 				}
 
 				postReset();
@@ -4525,6 +4579,19 @@ VK_IMPORT_DEVICE
 				;
 		}
 
+		VkResult checkReadback(const char* _operation, VkResult _result)
+		{
+			if (VK_ERROR_DEVICE_LOST == _result)
+			{
+				m_cmd.fail(_operation, _result);
+			}
+			else if (VK_SUCCESS != _result)
+			{
+				BX_TRACE("Vulkan %s failed: %d: %s.", _operation, _result, getName(_result) );
+			}
+			return _result;
+		}
+
 		typedef void (*SwapChainReadFn)(void* _src, uint32_t _width, uint32_t _height, bgfx::TextureFormat::Enum _format, uint32_t _pitch, const void* _userData);
 
 		bool readSwapChain(const SwapChainVK& _swapChain, VkBuffer _buffer, DeviceMemoryAllocationVK _memory, SwapChainReadFn _func, const void* _userData = NULL)
@@ -4545,10 +4612,17 @@ VK_IMPORT_DEVICE
 				readback.copyImageToBuffer(m_commandBuffer, _buffer, layout, VK_IMAGE_ASPECT_COLOR_BIT);
 
 				// stall for commandbuffer to finish
-				kick(true);
+				if (!kick(true) )
+				{
+					return false;
+				}
 
 				uint8_t* src;
-				VK_CHECK(vkMapMemory(m_device, _memory.mem, _memory.offset, _memory.size, 0, (void**)&src) );
+				const VkResult result = vkMapMemory(m_device, _memory.mem, _memory.offset, _memory.size, 0, (void**)&src);
+				if (VK_SUCCESS != checkReadback("vkMapMemory (screenshot)", result) )
+				{
+					return false;
+				}
 
 				_func(src, width, height, _swapChain.m_colorFormat, pitch, _userData);
 
@@ -4779,11 +4853,16 @@ VK_IMPORT_DEVICE
 			}
 		}
 
-		void kick(bool _finishAll = false)
+		bool kick(bool _finishAll = false)
 		{
-			m_cmd.kick(_finishAll);
-			VK_CHECK(m_cmd.alloc(&m_commandBuffer) );
+			m_commandBuffer = VK_NULL_HANDLE;
+			if (VK_SUCCESS != m_cmd.kick(_finishAll)
+			||  VK_SUCCESS != m_cmd.alloc(&m_commandBuffer) )
+			{
+				return false;
+			}
 			m_cmd.finish(_finishAll);
+			return true;
 		}
 
 		int32_t selectMemoryType(uint32_t _memoryTypeBits, uint32_t _propertyFlags, int32_t _startIndex = 0) const
@@ -4851,6 +4930,7 @@ VK_IMPORT_DEVICE
 				}
 			}
 			while (result != VK_SUCCESS
+			   &&  result != VK_ERROR_DEVICE_LOST
 			   &&  searchIndex >= 0);
 
 			return result;
@@ -4884,7 +4964,7 @@ VK_IMPORT_DEVICE
 
 			result = allocateMemory(&mr, _flags, _memory, _forcePrivateDeviceAllocation);
 
-			if (VK_SUCCESS != result
+			if (VK_SUCCESS != result && VK_ERROR_DEVICE_LOST != result
 			&&  (_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) )
 			{
 				result = allocateMemory(&mr, _flags & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT, _memory, _forcePrivateDeviceAllocation);
@@ -4893,6 +4973,8 @@ VK_IMPORT_DEVICE
 			if (VK_SUCCESS != result)
 			{
 				BX_TRACE("Create host buffer error: vkAllocateMemory failed %d: %s.", result, getName(result) );
+				vkDestroyBuffer(m_device, *_buffer, m_allocatorCb);
+				*_buffer = VK_NULL_HANDLE;
 				return result;
 			}
 
@@ -4900,6 +4982,9 @@ VK_IMPORT_DEVICE
 			if (VK_SUCCESS != result)
 			{
 				BX_TRACE("Create host buffer error: vkBindBufferMemory failed %d: %s.", result, getName(result) );
+				vkDestroyBuffer(m_device, *_buffer, m_allocatorCb);
+				*_buffer = VK_NULL_HANDLE;
+				m_memoryLru.recycle(*_memory);
 				return result;
 			}
 
@@ -4912,6 +4997,9 @@ VK_IMPORT_DEVICE
 				if (VK_SUCCESS != result)
 				{
 					BX_TRACE("Create host buffer error: vkMapMemory failed %d: %s.", result, getName(result) );
+					vkDestroyBuffer(m_device, *_buffer, m_allocatorCb);
+					*_buffer = VK_NULL_HANDLE;
+					m_memoryLru.recycle(*_memory);
 					return result;
 				}
 
@@ -4999,6 +5087,8 @@ VK_IMPORT_DEVICE
 		bool m_borderColorSupport;
 		bool m_timerQuerySupport;
 		bool m_swapchainMaintenance1Supported = false;
+		bool m_presentFenceSupported = false;
+		stl::vector<SwapChainVK::RetiredWindow> m_retiredWindows;
 
 		FrameBufferVK m_backBuffer;
 
@@ -5014,6 +5104,7 @@ VK_IMPORT_DEVICE
 		uint32_t        m_maxFrameLatency;
 		CommandQueueVK  m_cmd;
 		VkCommandBuffer m_commandBuffer;
+		bool m_shuttingDown = false;
 
 		VkDevice m_device;
 		VkDevice m_externalDevice;
@@ -6417,7 +6508,10 @@ VK_DESTROY
 			}
 
 			setMemoryBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
-			s_renderVK->kick(true);
+			if (!s_renderVK->kick(true) )
+			{
+				return;
+			}
 
 			commandBuffer = s_renderVK->m_commandBuffer;
 
@@ -6540,13 +6634,13 @@ VK_DESTROY
 			);
 	}
 
-	void ReadbackVK::readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip) const
+	VkResult ReadbackVK::readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip) const
 	{
 		BGFX_PROFILER_SCOPE("ReadbackVK::readback", kColorResource);
 
 		if (m_image == VK_NULL_HANDLE)
 		{
-			return;
+			return VK_ERROR_INITIALIZATION_FAILED;
 		}
 
 		const uint32_t mipHeight = bx::max(1, m_height >> _mip);
@@ -6556,12 +6650,17 @@ VK_DESTROY
 		const uint32_t numRows = (mipHeight + blockInfo.blockHeight - 1) / blockInfo.blockHeight;
 
 		const uint8_t* src;
-		VK_CHECK(vkMapMemory(s_renderVK->m_device, _memory, 0, VK_WHOLE_SIZE, 0, (void**)&src) );
+		const VkResult result = vkMapMemory(s_renderVK->m_device, _memory, 0, VK_WHOLE_SIZE, 0, (void**)&src);
+		if (VK_SUCCESS != result)
+		{
+			return result;
+		}
 		src += _offset;
 
 		bx::gather(_data, src, rowPitch, rowPitch, numRows);
 
 		vkUnmapMemory(s_renderVK->m_device, _memory);
+		return VK_SUCCESS;
 	}
 
 	VkResult TextureVK::create(VkCommandBuffer _commandBuffer, uint32_t _width, uint32_t _height, uint64_t _flags, VkFormat _format)
@@ -7691,16 +7790,7 @@ VK_DESTROY
 		m_resolution = _resolution;
 
 		m_queue = s_renderVK->m_globalQueue;
-
-		result = createSurface();
-
-		if (VK_SUCCESS != result)
-		{
-			BX_TRACE("Create swap chain error: creating surface failed %d: %s.", result, getName(result) );
-			goto error;
-		}
-
-		errorState = ErrorState::SurfaceCreated;
+		m_compatibilityWaits = 0;
 
 		{
 			m_sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -7715,19 +7805,14 @@ VK_DESTROY
 				;
 			m_sci.oldSwapchain          = VK_NULL_HANDLE;
 
-			for (uint32_t ii = 0; ii < BX_COUNTOF(m_backBufferColorImageView); ++ii)
+			errorState = ErrorState::SurfaceCreated;
+			result = createSurface();
+			if (VK_SUCCESS != result)
 			{
-				m_backBufferColorImage[ii]     = VK_NULL_HANDLE;
-				m_backBufferColorImageView[ii] = VK_NULL_HANDLE;
-				m_backBufferFrameBuffer[ii]    = VK_NULL_HANDLE;
-				m_backBufferFence[ii]          = VK_NULL_HANDLE;
-				m_presentDoneSemaphore[ii]     = VK_NULL_HANDLE;
-				m_renderDoneSemaphore[ii]      = VK_NULL_HANDLE;
+				goto error;
 			}
 
-			m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
-			m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
-
+			errorState = ErrorState::SwapChainCreated;
 			result = createSwapChain();
 
 			if (VK_SUCCESS != result)
@@ -7737,7 +7822,7 @@ VK_DESTROY
 			}
 		}
 
-		errorState = ErrorState::SwapChainCreated;
+		errorState = ErrorState::AttachmentsCreated;
 
 		{
 			result = createAttachments(_commandBuffer);
@@ -7748,8 +7833,6 @@ VK_DESTROY
 				goto error;
 			}
 		}
-
-		errorState = ErrorState::AttachmentsCreated;
 
 		{
 			result = createFrameBuffer();
@@ -7765,9 +7848,16 @@ VK_DESTROY
 
 	error:
 		BX_TRACE("errorState %d", errorState);
+		if (VK_ERROR_DEVICE_LOST == result)
+		{
+			s_renderVK->m_cmd.fail("SwapChainVK::create", result);
+		}
+		m_needToRecreateSurface = true;
+		m_needToRecreateSwapchain = true;
 		switch (errorState)
 		{
 		case ErrorState::AttachmentsCreated:
+			releaseFrameBuffer();
 			releaseAttachments();
 			[[fallthrough]];
 
@@ -7791,22 +7881,49 @@ VK_DESTROY
 
 	void SwapChainVK::destroy()
 	{
-		if (VK_NULL_HANDLE != m_swapChain)
+		if (VK_NULL_HANDLE != m_surface)
 		{
+			if (!s_renderVK->m_shuttingDown && !s_renderVK->isDeviceRemoved() )
+			{
+				const VkResult result = vkDeviceWaitIdle(s_renderVK->m_device);
+				if (VK_SUCCESS != result)
+				{
+					s_renderVK->m_cmd.fail("vkDeviceWaitIdle", result);
+				}
+			}
 			releaseFrameBuffer();
 			releaseAttachments();
+			if (VK_NULL_HANDLE != m_swapChain)
+			{
+				m_oldSwapChain = m_swapChain;
+				m_swapChain = VK_NULL_HANDLE;
+			}
 			releaseSwapChain();
+			releaseOldSwapChain();
+			if (!collectRetired(true) )
+			{
+				// The framebuffer slot may be reused before this surface becomes safe to release.
+				s_renderVK->m_retiredWindows.emplace_back();
+				RetiredWindow& window = s_renderVK->m_retiredWindows.back();
+				window.surface = m_surface;
+				window.generations.swap(m_retired);
+				m_surface = VK_NULL_HANDLE;
+				BX_TRACE("Vulkan window retirement deferred window=%p.", m_nwh);
+			}
 			releaseSurface();
 
 			// can't delay-delete the surface, since there can only be one swapchain per surface
 			// new framebuffer with the same window would get an error at swapchain creation
-			s_renderVK->kick(true);
+			if (!s_renderVK->m_shuttingDown)
+			{
+				s_renderVK->kick(true);
+			}
 		}
 
 		m_nwh = NULL;
 	}
 
-	void SwapChainVK::update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution)
+	VkResult SwapChainVK::update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution)
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::update", kColorFrame);
 
@@ -7821,12 +7938,14 @@ VK_DESTROY
 
 		const bool recreateSurface = false
 			|| m_needToRecreateSurface
+			|| VK_NULL_HANDLE == m_surface
 			|| m_nwh != _nwh
 			|| (m_resolution.reset & recreateSurfaceMask) != (_resolution.reset & recreateSurfaceMask)
 			;
 
 		const bool recreateSwapchain = false
 			|| m_needToRecreateSwapchain
+			|| VK_NULL_HANDLE == m_swapChain
 			|| m_resolution.formatColor        != _resolution.formatColor
 			|| m_resolution.formatDepthStencil != _resolution.formatDepthStencil
 			|| m_resolution.width              != _resolution.width
@@ -7843,72 +7962,126 @@ VK_DESTROY
 		m_nwh = _nwh;
 		m_resolution = _resolution;
 
-		if (recreateAttachments)
+		if (!recreateAttachments)
 		{
-			releaseFrameBuffer();
-			releaseAttachments();
+			return VK_SUCCESS;
+		}
 
-			if (recreateSwapchain)
+		m_needToRecreateSwapchain = true;
+		if (0 == _resolution.width || 0 == _resolution.height)
+		{
+			return VK_NOT_READY;
+		}
+		if (!collectRetired(false) )
+		{
+			return s_renderVK->m_cmd.m_result;
+		}
+		if (!recreateSurface && m_retired.size() >= kMaxBackBuffers)
+		{
+			// Coalesce this window's resizes while the presentation engine holds its old generations.
+			return VK_NOT_READY;
+		}
+		if (VK_NULL_HANDLE != m_swapChain
+		&& (!s_renderVK->m_presentFenceSupported || recreateSurface || m_needPresent) )
+		{
+			++m_compatibilityWaits;
+			if (1 == m_compatibilityWaits)
 			{
-				m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
-				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
-
-				releaseSwapChain();
-
-				if (recreateSurface)
+				BX_TRACE("Vulkan swapchain compatibility path window=%p presentFence=%d recreateSurface=%d acquired=%d.",
+					m_nwh, s_renderVK->m_presentFenceSupported, recreateSurface, m_needPresent);
+			}
+			BX_TRACE("Vulkan swapchain compatibility wait #%u window=%p.", m_compatibilityWaits, m_nwh);
+			const VkResult result = vkDeviceWaitIdle(s_renderVK->m_device);
+			if (VK_SUCCESS != result)
+			{
+				if (VK_ERROR_DEVICE_LOST == result)
 				{
-					m_sci.oldSwapchain = VK_NULL_HANDLE;
-					releaseSurface();
-					s_renderVK->kick(true);
-					_commandBuffer = s_renderVK->m_commandBuffer;
-
-					VkResult result = createSurface();
-					if (VK_SUCCESS != result)
-					{
-						BX_TRACE("Surface lost.");
-						return;
-					}
+					s_renderVK->m_cmd.fail("vkDeviceWaitIdle", result);
 				}
+				return result;
+			}
+		}
 
-				VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
-				VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &surfaceCapabilities);
+		releaseFrameBuffer();
+		releaseAttachments();
+		VkResult result = VK_SUCCESS;
+		if (recreateSwapchain)
+		{
+			if (VK_NULL_HANDLE != m_swapChain)
+			{
+				m_oldSwapChain = m_swapChain;
+				m_swapChain = VK_NULL_HANDLE;
+			}
+			releaseSwapChain();
 
-				// During window destruction min/maxImageExtent is populated by garbage/large values. But result is VK_SUCCESS.
-				const uint32_t surfaceExtentSanityMax = g_caps.limits.maxTextureSize;
-				const bool surfaceCapsSane = true
-					&& surfaceCapabilities.maxImageExtent.width  <= surfaceExtentSanityMax
-					&& surfaceCapabilities.maxImageExtent.height <= surfaceExtentSanityMax
-					;
-
-				const uint32_t width = bx::clamp<uint32_t>(
-					  m_resolution.width
-					, surfaceCapabilities.minImageExtent.width
-					, surfaceCapabilities.maxImageExtent.width
-					);
-				const uint32_t height = bx::clamp<uint32_t>(
-					  m_resolution.height
-					, surfaceCapabilities.minImageExtent.height
-					, surfaceCapabilities.maxImageExtent.height
-					);
-
-				// swapchain can't have size 0
-				// on some platforms this happens when minimized
-				if (width  == 0
-				||  height == 0
-				||  VK_SUCCESS != result
-				||  !surfaceCapsSane)
+			if (recreateSurface)
+			{
+				releaseOldSwapChain();
+				if (!collectRetired(true) )
 				{
-					m_sci.oldSwapchain = VK_NULL_HANDLE;
-					s_renderVK->kick(true);
-					return;
+					return s_renderVK->isDeviceRemoved() ? s_renderVK->m_cmd.m_result : VK_NOT_READY;
 				}
-
-				VK_CHECK(createSwapChain() );
+				releaseSurface();
+				if (!s_renderVK->kick(true) )
+				{
+					return s_renderVK->m_cmd.m_result;
+				}
+				_commandBuffer = s_renderVK->m_commandBuffer;
+				result = createSurface();
 			}
 
-			VK_CHECK(createAttachments(_commandBuffer) );
-			VK_CHECK(createFrameBuffer() );
+			if (VK_SUCCESS == result)
+			{
+				VkSurfaceCapabilitiesKHR capabilities = {};
+				result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &capabilities);
+				if (VK_SUCCESS == result
+				&& (0 == capabilities.currentExtent.width || 0 == capabilities.currentExtent.height
+				|| 0 == capabilities.maxImageExtent.width || 0 == capabilities.maxImageExtent.height
+				|| capabilities.maxImageExtent.width > g_caps.limits.maxTextureSize
+				|| capabilities.maxImageExtent.height > g_caps.limits.maxTextureSize) )
+				{
+					result = VK_NOT_READY;
+				}
+			}
+
+			if (VK_SUCCESS == result)
+			{
+				result = createSwapChain();
+			}
 		}
+
+		if (VK_SUCCESS == result)
+		{
+			result = createAttachments(_commandBuffer);
+		}
+		if (VK_SUCCESS == result)
+		{
+			result = createFrameBuffer();
+		}
+		if (VK_SUCCESS == result)
+		{
+			m_needToRecreateSwapchain = false;
+			return VK_SUCCESS;
+		}
+
+		releaseFrameBuffer();
+		releaseAttachments();
+		if (VK_NULL_HANDLE != m_swapChain)
+		{
+			m_oldSwapChain = m_swapChain;
+			m_swapChain = VK_NULL_HANDLE;
+		}
+		releaseSwapChain();
+		m_needToRecreateSurface |= VK_ERROR_SURFACE_LOST_KHR == result;
+		if (VK_ERROR_DEVICE_LOST == result)
+		{
+			s_renderVK->m_cmd.fail("SwapChainVK::update", result);
+		}
+		else if (VK_NOT_READY != result)
+		{
+			BX_TRACE("Vulkan swapchain update failed: %d: %s.", result, getName(result) );
+		}
+		return result;
 	}
 
 	VkResult SwapChainVK::createSurface()
@@ -8071,7 +8244,7 @@ VK_DESTROY
 #	error "Figure out KHR surface..."
 #endif // BX_PLATFORM_
 
-		m_needToRecreateSurface = false;
+		m_needToRecreateSurface = VK_SUCCESS != result;
 
 		if (VK_SUCCESS != result)
 		{
@@ -8089,7 +8262,8 @@ VK_DESTROY
 		||  !surfaceSupported)
 		{
 			BX_TRACE("Create surface error: Presentation to the given surface not supported.");
-			return VK_ERROR_INITIALIZATION_FAILED;
+			m_needToRecreateSurface = true;
+			return VK_SUCCESS == result ? VK_ERROR_INITIALIZATION_FAILED : result;
 		}
 
 		return result;
@@ -8109,13 +8283,6 @@ VK_DESTROY
 		const VkPhysicalDevice physicalDevice = s_renderVK->m_physicalDevice;
 		const VkDevice device = s_renderVK->m_device;
 		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
-
-		// Waiting for the device to be idle seems to get rid of VK_DEVICE_LOST
-		// upon resizing the window quickly. See:
-		//  - https://github.com/mpv-player/mpv/issues/8360
-		//  - https://github.com/bkaradzic/bgfx/issues/3227
-		result = vkDeviceWaitIdle(device);
-		BX_WARN(VK_SUCCESS == result, "Create swapchain error: vkDeviceWaitIdle() failed: %d: %s", result, getName(result) );
 
 		VkSurfaceCapabilitiesKHR surfaceCapabilities;
 		result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &surfaceCapabilities);
@@ -8256,14 +8423,17 @@ VK_DESTROY
 			m_sci.pNext = &modesInfo;
 		}
 
+		m_sci.oldSwapchain = m_oldSwapChain;
 		result = vkCreateSwapchainKHR(device, &m_sci, allocatorCb, &m_swapChain);
+		// Once passed as oldSwapchain, the old generation is retired even on failure.
+		m_sci.oldSwapchain = VK_NULL_HANDLE;
+		m_sci.pNext = NULL;
+		releaseOldSwapChain();
 		if (VK_SUCCESS != result)
 		{
 			BX_TRACE("Create swapchain error: vkCreateSwapchainKHR failed %d: %s.", result, getName(result) );
 			return result;
 		}
-
-		m_sci.oldSwapchain = m_swapChain;
 
 		result = vkGetSwapchainImagesKHR(device, m_swapChain, &m_numSwapChainImages, NULL);
 		if (VK_SUCCESS != result)
@@ -8350,8 +8520,12 @@ VK_DESTROY
 
 		for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
 		{
-			if (VK_SUCCESS != vkCreateSemaphore(device, &sci, allocatorCb, &m_presentDoneSemaphore[ii])
-			||  VK_SUCCESS != vkCreateSemaphore(device, &sci, allocatorCb, &m_renderDoneSemaphore[ii]) )
+			result = vkCreateSemaphore(device, &sci, allocatorCb, &m_presentDoneSemaphore[ii]);
+			if (VK_SUCCESS == result)
+			{
+				result = vkCreateSemaphore(device, &sci, allocatorCb, &m_renderDoneSemaphore[ii]);
+			}
+			if (VK_SUCCESS != result)
 			{
 				BX_TRACE("Create swapchain error: vkCreateSemaphore failed %d: %s.", result, getName(result) );
 				return result;
@@ -8365,20 +8539,176 @@ VK_DESTROY
 		m_currentSemaphore = 0;
 
 		m_needPresent = false;
-		m_needToRecreateSwapchain = false;
 
 		return result;
+	}
+
+	void SwapChainVK::releaseOldSwapChain()
+	{
+		for (const RetiredPresentation& old : m_retired)
+		{
+			if (old.swapchain == m_oldSwapChain)
+			{
+				m_oldSwapChain = VK_NULL_HANDLE; // The retirement record owns this handle.
+				return;
+			}
+		}
+		release(m_oldSwapChain);
+	}
+
+	bool SwapChainVK::collectRetired(bool _wait)
+	{
+		return collectGenerations(m_retired, m_oldSwapChain, _wait);
+	}
+
+	void SwapChainVK::collectWindows(bool _shutdown)
+	{
+		auto& windows = s_renderVK->m_retiredWindows;
+		for (size_t ii = 0; ii < windows.size(); )
+		{
+			RetiredWindow& window = windows[ii];
+			collectGenerations(window.generations, VK_NULL_HANDLE, _shutdown);
+			if (window.generations.empty())
+			{
+				release(window.surface);
+				windows.erase(windows.begin() + ii);
+			}
+			else if (_shutdown)
+			{
+				// A broken driver can delay final shutdown. Never destroy a live parent.
+				bx::sleep(10);
+			}
+			else
+			{
+				++ii;
+			}
+		}
+	}
+
+	bool SwapChainVK::collectGenerations(stl::vector<RetiredPresentation>& _generations, VkSwapchainKHR _kept, bool _wait)
+	{
+		for (size_t ii = 0; ii < _generations.size(); )
+		{
+			RetiredPresentation& old = _generations[ii];
+			if (old.swapchain == _kept)
+			{
+				++ii;
+				continue; // Still needed as oldSwapchain for the next create.
+			}
+			if (VK_ERROR_DEVICE_LOST != s_renderVK->m_cmd.m_result)
+			{
+				VkResult result = vkWaitForFences(s_renderVK->m_device, uint32_t(old.fences.size()),
+					&old.fences[0], VK_TRUE, _wait ? UINT64_MAX : 0);
+				if (_wait && VK_SUCCESS != result && VK_ERROR_DEVICE_LOST != result)
+				{
+					// Some drivers allocate temporary wait-set memory. Retry one fence at a time
+					// and accept a directly observed signal even if that host wait also failed.
+					const VkResult idle = vkDeviceWaitIdle(s_renderVK->m_device);
+					if (!old.reportedWaitFailure)
+					{
+						BX_TRACE("Vulkan retirement wait returned %s, compatibility idle returned %s, retrying individual fences.", getName(result), getName(idle) );
+						old.reportedWaitFailure = true;
+					}
+					if (VK_ERROR_DEVICE_LOST == idle)
+					{
+						result = idle;
+					}
+					else
+					{
+						for (VkFence fence : old.fences)
+						{
+							result = vkWaitForFences(s_renderVK->m_device, 1, &fence, VK_TRUE, UINT64_MAX);
+							if (VK_SUCCESS != result && VK_ERROR_DEVICE_LOST != result)
+							{
+								result = vkGetFenceStatus(s_renderVK->m_device, fence);
+							}
+							if (VK_SUCCESS != result)
+							{
+								break;
+							}
+						}
+					}
+				}
+				if (!_wait && VK_TIMEOUT == result)
+				{
+					++ii;
+					continue;
+				}
+				if (VK_SUCCESS != result)
+				{
+					if (VK_ERROR_DEVICE_LOST == result)
+					{
+						s_renderVK->m_cmd.fail("vkWaitForFences (retired presentation)", result);
+					}
+					else if (_wait)
+					{
+						return false;
+					}
+					else
+					{
+						++ii;
+						continue;
+					}
+				}
+			}
+			for (VkFence& fence : old.fences) vkDestroy(fence);
+			// WSI is finished. Defer GPU-owned handles through the normal command-slot fence.
+			for (VkSemaphore& semaphore : old.semaphores) release(semaphore);
+			release(old.swapchain);
+			_generations.erase(_generations.begin() + ii);
+		}
+		return true;
+	}
+
+	VkResult SwapChainVK::getPresentFence(VkFence& _fence)
+	{
+		// Present fences for one chain/queue signal in submission order.
+		if (!m_presentFences.empty())
+		{
+			VkFence fence = m_presentFences.front();
+			VkResult result = vkWaitForFences(s_renderVK->m_device, 1, &fence, VK_TRUE, 0);
+			if (VK_SUCCESS == result)
+			{
+				result = vkResetFences(s_renderVK->m_device, 1, &fence);
+				if (VK_SUCCESS == result)
+				{
+					m_presentFences.erase(m_presentFences.begin());
+					_fence = fence;
+				}
+				return result;
+			}
+			if (VK_TIMEOUT != result) return result;
+		}
+		VkFenceCreateInfo ci{};
+		ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		return vkCreateFence(s_renderVK->m_device, &ci, s_renderVK->m_allocatorCb, &_fence);
 	}
 
 	void SwapChainVK::releaseSwapChain()
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::releaseSwapChain", kColorFrame);
 
+		if (!m_presentFences.empty())
+		{
+			BX_ASSERT(VK_NULL_HANDLE != m_oldSwapChain, "Retiring unknown swapchain.");
+			m_retired.emplace_back();
+			RetiredPresentation& old = m_retired.back();
+			old.swapchain = m_oldSwapChain;
+			old.fences.swap(m_presentFences);
+			for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
+			{
+				old.semaphores[ii] = m_renderDoneSemaphore[ii];
+				m_renderDoneSemaphore[ii] = VK_NULL_HANDLE;
+			}
+			BX_TRACE("Vulkan swapchain retirement window=%p pending=%u.", m_nwh, uint32_t(m_retired.size()) );
+		}
+
 		for (uint32_t ii = 0; ii < BX_COUNTOF(m_backBufferColorImageView); ++ii)
 		{
 			release(m_backBufferColorImageView[ii]);
 
 			m_backBufferFence[ii] = VK_NULL_HANDLE;
+			m_backBufferColorImage[ii] = VK_NULL_HANDLE;
 		}
 
 		for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
@@ -8388,6 +8718,11 @@ VK_DESTROY
 		}
 
 		release(m_swapChain);
+		m_numSwapChainImages = 0;
+		m_backBufferColorIdx = 0;
+		m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+		m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
+		m_needPresent = false;
 	}
 
 	VkResult SwapChainVK::createAttachments(VkCommandBuffer _commandBuffer)
@@ -8626,7 +8961,7 @@ VK_DESTROY
 		BGFX_PROFILER_SCOPE("SwapChainVK::acquire", kColorFrame);
 
 		if (VK_NULL_HANDLE == m_swapChain
-		||  m_needToRecreateSwapchain)
+		|| (!m_needPresent && m_needToRecreateSwapchain) )
 		{
 			return false;
 		}
@@ -8659,6 +8994,7 @@ VK_DESTROY
 				// compositor stopped serving; skip this swap chain for this frame instead
 				// of stalling all swap chains. The semaphore was not used, undo the rotation.
 				m_currentSemaphore = (m_currentSemaphore + kMaxBackBuffers - 1) % kMaxBackBuffers;
+				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
 				return false;
 			}
 
@@ -8672,18 +9008,25 @@ VK_DESTROY
 			case VK_SUCCESS:
 				break;
 
-			case VK_ERROR_SURFACE_LOST_KHR:
-				m_needToRecreateSurface = true;
-				m_needToRecreateSwapchain = true;
-				return false;
-
-			case VK_ERROR_OUT_OF_DATE_KHR:
 			case VK_SUBOPTIMAL_KHR:
 				m_needToRecreateSwapchain = true;
+				break;
+
+			case VK_ERROR_SURFACE_LOST_KHR:
+				m_needToRecreateSurface = true;
+				[[fallthrough]];
+
+			case VK_ERROR_OUT_OF_DATE_KHR:
+				m_needToRecreateSwapchain = true;
+				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
 				return false;
 
 			default:
-				BX_ASSERT(VK_SUCCESS == result, "vkAcquireNextImageKHR(...); VK error 0x%x: %s", result, getName(result) );
+				if (VK_ERROR_DEVICE_LOST == result)
+				{
+					s_renderVK->m_cmd.fail("vkAcquireNextImageKHR", result);
+				}
+				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
 				return false;
 			}
 
@@ -8691,13 +9034,18 @@ VK_DESTROY
 			{
 				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
 
-				VK_CHECK(vkWaitForFences(
+				result = vkWaitForFences(
 					  device
 					, 1
 					, &m_backBufferFence[m_backBufferColorIdx]
 					, VK_TRUE
 					, UINT64_MAX
-					) );
+					);
+				if (VK_SUCCESS != result)
+				{
+					s_renderVK->m_cmd.fail("vkWaitForFences (swapchain image)", result);
+					return false;
+				}
 			}
 
 			transitionImage(_commandBuffer);
@@ -8716,6 +9064,7 @@ VK_DESTROY
 	void SwapChainVK::present()
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVk::present", kColorFrame);
+		if (!collectRetired(false)) return;
 
 		if (VK_NULL_HANDLE != m_swapChain
 		&&  m_needPresent)
@@ -8746,11 +9095,43 @@ VK_DESTROY
 				pi.pNext = &presentModeInfo;
 			}
 
+			VkFence presentFence = VK_NULL_HANDLE;
+			VkSwapchainPresentFenceInfoEXT fenceInfo{};
+			if (s_renderVK->m_presentFenceSupported)
+			{
+				const VkResult result = getPresentFence(presentFence);
+				if (VK_SUCCESS != result)
+				{
+					if (VK_ERROR_DEVICE_LOST == result) s_renderVK->m_cmd.fail("getPresentFence", result);
+					m_needToRecreateSwapchain = true;
+					m_needPresent = false;
+					return;
+				}
+				fenceInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+				fenceInfo.pNext = pi.pNext;
+				fenceInfo.swapchainCount = 1;
+				fenceInfo.pFences = &presentFence;
+				pi.pNext = &fenceInfo;
+			}
+
 			VkResult result;
 			{
 				BGFX_PROFILER_SCOPE("vkQueuePresentHKR", kColorFrame);
 
 				result = vkQueuePresentKHR(m_queue, &pi);
+			}
+			if (VK_NULL_HANDLE != presentFence)
+			{
+				if (VK_ERROR_OUT_OF_HOST_MEMORY == result || VK_ERROR_OUT_OF_DEVICE_MEMORY == result || VK_ERROR_DEVICE_LOST == result)
+				{
+					// OOM did not enqueue any operations. A lost device will no longer submit.
+					vkDestroy(presentFence);
+				}
+				else
+				{
+					// OUT_OF_DATE and SURFACE_LOST still enqueue the semaphore wait and fence.
+					m_presentFences.push_back(presentFence);
+				}
 			}
 
 			if (result != VK_SUCCESS)
@@ -8760,6 +9141,13 @@ VK_DESTROY
 
 			switch (result)
 			{
+			case VK_SUCCESS:
+				break;
+
+			case VK_ERROR_DEVICE_LOST:
+				s_renderVK->m_cmd.fail("vkQueuePresentKHR", result);
+				break;
+
 			case VK_ERROR_SURFACE_LOST_KHR:
 				m_needToRecreateSurface = true;
 				m_needToRecreateSwapchain = true;
@@ -8771,7 +9159,8 @@ VK_DESTROY
 				break;
 
 			default:
-				BX_ASSERT(VK_SUCCESS == result, "vkQueuePresentKHR(...); VK error 0x%x: %s", result, getName(result) );
+				// An unqueued present leaves an acquired image and its semaphore in this generation.
+				m_needToRecreateSwapchain = true;
 				break;
 			}
 
@@ -8852,6 +9241,10 @@ VK_DESTROY
 			resolution.reset &= ~BGFX_RESET_MSAA_MASK;
 		}
 
+		m_denseIdx = _denseIdx;
+		m_nwh = _nwh;
+		m_width = _width;
+		m_height = _height;
 		result = m_swapChain.create(s_renderVK->m_commandBuffer, _nwh, resolution);
 
 		if (VK_SUCCESS != result)
@@ -8866,8 +9259,6 @@ VK_DESTROY
 			return result;
 		}
 
-		m_denseIdx = _denseIdx;
-		m_nwh      = _nwh;
 		m_width    = m_swapChain.m_sci.imageExtent.width;
 		m_height   = m_swapChain.m_sci.imageExtent.height;
 		m_sampler  = m_swapChain.m_sampler;
@@ -8972,7 +9363,13 @@ VK_DESTROY
 	{
 		BGFX_PROFILER_SCOPE("FrameBufferVK::update", kColorResource);
 
-		m_swapChain.update(_commandBuffer, m_nwh, _resolution);
+		const VkResult result = m_swapChain.update(_commandBuffer, m_nwh, _resolution);
+		if (VK_SUCCESS != result)
+		{
+			m_needPresent = false;
+			m_currentFramebuffer = VK_NULL_HANDLE;
+			return;
+		}
 		VK_CHECK(s_renderVK->getRenderPass(m_swapChain, 0, &m_renderPass, &m_renderPassHashKey) );
 		// Don't believe the passed Resolution, as the Vulkan driver might have
 		// specified another resolution, which we had to obey.
@@ -9052,7 +9449,7 @@ VK_DESTROY
 		// buffer is, so recreate here when the swap chain was flagged, e.g. with
 		// VK_SUBOPTIMAL_KHR after the window moved to another display.
 		if (this != &s_renderVK->m_backBuffer
-		&&  VK_NULL_HANDLE != m_swapChain.m_swapChain
+		&&  !m_swapChain.m_needPresent
 		&& (m_swapChain.m_needToRecreateSwapchain || m_swapChain.m_needToRecreateSurface) )
 		{
 			update(_commandBuffer, m_swapChain.m_resolution);
@@ -9061,9 +9458,9 @@ VK_DESTROY
 			_commandBuffer = s_renderVK->m_commandBuffer;
 		}
 
-		const bool acquired = m_swapChain.acquire(_commandBuffer, _block);
+		const bool acquired = !s_renderVK->isDeviceRemoved() && m_swapChain.acquire(_commandBuffer, _block);
 		m_needPresent = m_swapChain.m_needPresent;
-		m_currentFramebuffer = m_swapChain.m_backBufferFrameBuffer[m_swapChain.m_backBufferColorIdx];
+		m_currentFramebuffer = acquired ? m_swapChain.m_backBufferFrameBuffer[m_swapChain.m_backBufferColorIdx] : VK_NULL_HANDLE;
 
 		return acquired;
 	}
@@ -9103,10 +9500,10 @@ VK_DESTROY
 
 		m_numSignalSemaphores = 0;
 		m_numWaitSemaphores   = 0;
+		m_numSwapChains       = 0;
 
 		m_activeCommandBuffer = VK_NULL_HANDLE;
-		m_currentFence        = VK_NULL_HANDLE;
-		m_completedFence      = VK_NULL_HANDLE;
+		m_result              = VK_SUCCESS;
 
 		m_submitted = 0;
 
@@ -9186,6 +9583,7 @@ VK_DESTROY
 		for (uint32_t ii = 0, maxFrameLatency = s_renderVK->m_maxFrameLatency; ii < maxFrameLatency; ++ii)
 		{
 			vkDestroy(m_commandList[ii].m_fence);
+			m_commandList[ii].m_pending = false;
 			m_commandList[ii].m_commandBuffer = VK_NULL_HANDLE;
 			vkDestroy(m_commandList[ii].m_commandPool);
 		}
@@ -9197,29 +9595,33 @@ VK_DESTROY
 
 		VkResult result = VK_SUCCESS;
 
+		if (VK_SUCCESS != m_result)
+		{
+			return m_result;
+		}
+
 		if (m_activeCommandBuffer == VK_NULL_HANDLE)
 		{
 			const VkDevice device = s_renderVK->m_device;
 			CommandList& commandList = m_commandList[m_currentFrameInFlight];
 
+			if (commandList.m_pending)
 			{
 				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
 
 				result = vkWaitForFences(device, 1, &commandList.m_fence, VK_TRUE, UINT64_MAX);
-			}
-
-			if (VK_SUCCESS != result)
-			{
-				BX_TRACE("Allocate command buffer error: vkWaitForFences failed %d: %s.", result, getName(result) );
-				return result;
+				if (VK_SUCCESS != result)
+				{
+					return fail("vkWaitForFences", result);
+				}
+				commandList.m_pending = false;
 			}
 
 			result = vkResetCommandPool(device, commandList.m_commandPool, 0);
 
 			if (VK_SUCCESS != result)
 			{
-				BX_TRACE("Allocate command buffer error: vkResetCommandPool failed %d: %s.", result, getName(result) );
-				return result;
+				return fail("vkResetCommandPool", result);
 			}
 
 			VkCommandBufferBeginInfo cbi;
@@ -9232,12 +9634,10 @@ VK_DESTROY
 
 			if (VK_SUCCESS != result)
 			{
-				BX_TRACE("Allocate command buffer error: vkBeginCommandBuffer failed %d: %s.", result, getName(result) );
-				return result;
+				return fail("vkBeginCommandBuffer", result);
 			}
 
 			m_activeCommandBuffer = commandList.m_commandBuffer;
-			m_currentFence = commandList.m_fence;
 		}
 
 		if (NULL != _outCommandBuffer)
@@ -9274,16 +9674,33 @@ VK_DESTROY
 			m_numSignalSemaphores++;
 		}
 
-		_swapChain.m_backBufferFence[_swapChain.m_backBufferColorIdx] = m_currentFence;
+		BX_ASSERT(m_numSwapChains < BX_COUNTOF(m_swapChains), "Too many swap chains in one submission.");
+		m_swapChains[m_numSwapChains++] = { &_swapChain, _swapChain.m_backBufferColorIdx };
 	}
 
-	void CommandQueueVK::kick(bool _wait)
+	VkResult CommandQueueVK::fail(const char* _operation, VkResult _result)
+	{
+		if (VK_SUCCESS == m_result || VK_ERROR_DEVICE_LOST == _result)
+		{
+			m_result = _result;
+			BX_TRACE("Vulkan queue retired: %s returned %d: %s.", _operation, _result, getName(_result) );
+		}
+		return m_result;
+	}
+
+	VkResult CommandQueueVK::kick(bool _wait)
 	{
 		BGFX_PROFILER_SCOPE("CommandQueueVK::kick", kColorDraw);
+
+		if (VK_SUCCESS != m_result)
+		{
+			return m_result;
+		}
 
 		if (VK_NULL_HANDLE != m_activeCommandBuffer)
 		{
 			const VkDevice device = s_renderVK->m_device;
+			CommandList& commandList = m_commandList[m_currentFrameInFlight];
 
 			for (TextureHandle th : m_external)
 			{
@@ -9296,12 +9713,17 @@ VK_DESTROY
 				, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
 				);
 
-			VK_CHECK(vkEndCommandBuffer(m_activeCommandBuffer) );
+			VkResult result = vkEndCommandBuffer(m_activeCommandBuffer);
+			if (VK_SUCCESS != result)
+			{
+				return fail("vkEndCommandBuffer", result);
+			}
 
-			m_completedFence = m_currentFence;
-			m_currentFence = VK_NULL_HANDLE;
-
-			VK_CHECK(vkResetFences(device, 1, &m_completedFence) );
+			result = vkResetFences(device, 1, &commandList.m_fence);
+			if (VK_SUCCESS != result)
+			{
+				return fail("vkResetFences", result);
+			}
 
 			VkSubmitInfo si;
 			si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -9314,27 +9736,48 @@ VK_DESTROY
 			si.signalSemaphoreCount  = m_numSignalSemaphores;
 			si.pSignalSemaphores     = &m_signalSemaphores[0];
 
-			m_numWaitSemaphores   = 0;
-			m_numSignalSemaphores = 0;
-
 			{
 				BGFX_PROFILER_SCOPE("vkQueueSubmit", kColorDraw);
 
-				VK_CHECK(vkQueueSubmit(m_queue, 1, &si, m_completedFence) );
+				result = vkQueueSubmit(m_queue, 1, &si, commandList.m_fence);
+				if (VK_ERROR_OUT_OF_HOST_MEMORY == result || VK_ERROR_OUT_OF_DEVICE_MEMORY == result)
+				{
+					// An allocation failure leaves the command buffer, semaphores, and fence unaffected.
+					BX_TRACE("vkQueueSubmit returned %d: %s. Retrying the same submission once.", result, getName(result) );
+					result = vkQueueSubmit(m_queue, 1, &si, commandList.m_fence);
+				}
 			}
+			if (VK_SUCCESS != result)
+			{
+				return fail("vkQueueSubmit", result);
+			}
+
+			commandList.m_pending = true;
+			for (uint32_t ii = 0; ii < m_numSwapChains; ++ii)
+			{
+				const SubmittedImage& image = m_swapChains[ii];
+				image.m_swapChain->m_backBufferFence[image.m_image] = commandList.m_fence;
+			}
+			m_numSwapChains       = 0;
+			m_numWaitSemaphores   = 0;
+			m_numSignalSemaphores = 0;
+			m_activeCommandBuffer = VK_NULL_HANDLE;
+			m_currentFrameInFlight = (m_currentFrameInFlight + 1) % s_renderVK->m_maxFrameLatency;
+			++m_submitted;
 
 			if (_wait)
 			{
 				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
 
-				VK_CHECK(vkWaitForFences(device, 1, &m_completedFence, VK_TRUE, UINT64_MAX) );
+				result = vkWaitForFences(device, 1, &commandList.m_fence, VK_TRUE, UINT64_MAX);
+				if (VK_SUCCESS != result)
+				{
+					return fail("vkWaitForFences", result);
+				}
+				commandList.m_pending = false;
 			}
-
-			m_activeCommandBuffer = VK_NULL_HANDLE;
-
-			m_currentFrameInFlight = (m_currentFrameInFlight + 1) % s_renderVK->m_maxFrameLatency;
-			m_submitted++;
 		}
+		return VK_SUCCESS;
 	}
 
 	void CommandQueueVK::finish(bool _finishAll)
@@ -9590,7 +10033,7 @@ VK_DESTROY
 
 	void RendererContextVK::submit(Frame* _render, const ClearQuad& /*_clearQuad*/, const MipGen& /*_mipGen*/, TextVideoMemBlitter& _textVideoMemBlitter)
 	{
-		if (updateResolution(_render->m_resolution) )
+		if (isDeviceRemoved() || updateResolution(_render->m_resolution) || isDeviceRemoved() )
 		{
 			return;
 		}
@@ -9733,6 +10176,10 @@ VK_DESTROY
 			);
 
 		m_occlusionQuery.flush(_render);
+		if (isDeviceRemoved() )
+		{
+			return;
+		}
 
 		if (0 == (_render->m_debug&BGFX_DEBUG_IFH) )
 		{
@@ -9772,6 +10219,10 @@ VK_DESTROY
 
 						fbh = _render->m_view[view].m_fbh;
 						setFrameBuffer(fbh);
+						if (isDeviceRemoved() )
+						{
+							return;
+						}
 					}
 				}
 
@@ -10624,6 +11075,10 @@ VK_DESTROY
 			{
 				captureElapsed = -bx::getHPCounter();
 				capture();
+				if (isDeviceRemoved() )
+				{
+					return;
+				}
 				captureElapsed += bx::getHPCounter();
 
 				profiler.end();

@@ -178,8 +178,9 @@ namespace bgfx { namespace noop
 		{
 		}
 
-		void readTexture(TextureHandle /*_handle*/, void* /*_data*/, uint16_t /*_layer*/, uint8_t /*_mip*/) override
+		void readTexture(TextureHandle /*_handle*/, void* _data, uint16_t /*_layer*/, uint8_t /*_mip*/) override
 		{
+			notifyReadbackFailure(_data);
 		}
 
 		void resizeTexture(TextureHandle /*_handle*/, uint16_t /*_width*/, uint16_t /*_height*/, uint8_t /*_numMips*/, uint16_t /*_numLayers*/) override
@@ -219,8 +220,9 @@ namespace bgfx { namespace noop
 		{
 		}
 
-		void requestScreenShot(FrameBufferHandle /*_handle*/, const char* /*_filePath*/) override
+		void requestScreenShot(FrameBufferHandle _handle, const char* _filePath) override
 		{
+			notifyScreenshotFailure(_handle, _filePath);
 		}
 
 		void updateViewName(ViewId /*_id*/, const char* /*_name*/) override

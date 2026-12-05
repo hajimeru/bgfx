@@ -626,7 +626,8 @@ WL_EGL_IMPORT
 			m_current = NULL;
 
 			m_swapInterval = !!(_resolution.reset & BGFX_RESET_VSYNC) ? 1 : 0;
-			eglSwapInterval(m_display, m_swapInterval);
+			const int32_t intervalError = applySwapInterval();
+			BGFX_FATAL(EGL_SUCCESS == intervalError, Fatal::UnableToInitialize, "eglSwapInterval failed: 0x%x", intervalError);
 		}
 
 		import();
@@ -684,7 +685,7 @@ WL_EGL_IMPORT
 #	endif // BX_PLATFORM_RPI
 	}
 
-	void GlContext::resize(const Resolution& _resolution)
+	int32_t GlContext::resize(const Resolution& _resolution)
 	{
 #	if BX_PLATFORM_ANDROID
 		if (NULL != m_display)
@@ -735,8 +736,24 @@ WL_EGL_IMPORT
 			// Apply to the currently-bound (main) surface. Secondary SwapChainGL surfaces
 			// get the value applied lazily in makeCurrent() when they become current, since
 			// eglSwapInterval is per-surface.
-			EGL_CHECK(eglSwapInterval(m_display, m_swapInterval) );
+			return applySwapInterval();
 		}
+		return EGL_SUCCESS;
+	}
+
+	int32_t GlContext::applySwapInterval()
+	{
+		if (NULL != m_display && EGL_TRUE != eglSwapInterval(m_display, m_swapInterval) )
+		{
+			const EGLint error = eglGetError();
+			bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL operation=eglSwapInterval error=0x%x interval=%d\n", error, m_swapInterval);
+			if (EGL_CONTEXT_LOST == error)
+			{
+				return error;
+			}
+			// The surface is already bound. A rejected interval only affects pacing.
+		}
+		return EGL_SUCCESS;
 	}
 
 	uint64_t GlContext::getCaps() const
@@ -817,11 +834,7 @@ WL_EGL_IMPORT
 #endif
 
 			// eglSwapInterval is per-surface and must follow the surface switch.
-			if (NULL != m_display && EGL_TRUE != eglSwapInterval(m_display, m_swapInterval) )
-			{
-				const EGLint error = eglGetError();
-				return EGL_SUCCESS != error ? error : EGL_BAD_SURFACE;
-			}
+			return applySwapInterval();
 		}
 		return EGL_SUCCESS;
 	}
@@ -832,8 +845,12 @@ WL_EGL_IMPORT
 		m_contextLost = true;
 		m_current = NULL;
 	}
-	int32_t GlContext::swapStatus(SwapChainGL* _swapChain)
+	int32_t GlContext::swapStatus(SwapChainGL* _swapChain, const char** _operation)
 	{
+		if (NULL != _operation)
+		{
+			*_operation = "eglMakeCurrent";
+		}
 		const int32_t bindError = makeCurrentStatus(_swapChain);
 		if (EGL_SUCCESS != bindError)
 		{
@@ -842,6 +859,10 @@ WL_EGL_IMPORT
 		if (NULL == m_display)
 		{
 			return EGL_SUCCESS;
+		}
+		if (NULL != _operation)
+		{
+			*_operation = "eglSwapBuffers";
 		}
 		const EGLSurface surface = NULL == _swapChain ? m_surface : _swapChain->m_surface;
 		if (EGL_TRUE == eglSwapBuffers(m_display, surface) )

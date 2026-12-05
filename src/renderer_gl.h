@@ -1256,7 +1256,9 @@ namespace bgfx { namespace gl
 	bool allowEglGlCall();
 	bool prepareEglGlCall(const char* _file, uint16_t _line, const char* _call);
 	void checkEglGlCall(const char* _file, uint16_t _line, const char* _call);
-	bool checkEglQueryCall(const char* _file, uint16_t _line, const char* _call);
+	enum class OptionalGlCall { Query, QueryAllocation, Annotation };
+	bool prepareEglOptionalGlCall(const char* _file, uint16_t _line);
+	bool checkEglOptionalGlCall(const char* _file, uint16_t _line, const char* _call, OptionalGlCall _kind);
 #	define GL_CHECK(_call)                                                     \
 		BX_MACRO_BLOCK_BEGIN                                                  \
 			if (prepareEglGlCall(__FILE__, uint16_t(__LINE__), #_call) )                                             \
@@ -1275,10 +1277,12 @@ namespace bgfx { namespace gl
 #endif // BGFX_CONFIG_DEBUG
 
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
-#	define GL_QUERY_CHECK(_call) (_call, checkEglQueryCall(__FILE__, uint16_t(__LINE__), #_call))
+#	define GL_OPTIONAL_CHECK(_kind, _call) (prepareEglOptionalGlCall(__FILE__, uint16_t(__LINE__) ) \
+		&& (_call, checkEglOptionalGlCall(__FILE__, uint16_t(__LINE__), #_call, OptionalGlCall::_kind) ))
 #else
-#	define GL_QUERY_CHECK(_call) ([&]() { GL_CHECK(_call); return true; }())
+#	define GL_OPTIONAL_CHECK(_kind, _call) ([&]() { GL_CHECK(_call); return true; }())
 #endif
+#define GL_QUERY_CHECK(_call) GL_OPTIONAL_CHECK(Query, _call)
 
 #define GL_IMPORT_TYPEDEFS 1
 #define GL_IMPORT(_optional, _proto, _func, _import) extern _proto _func
@@ -1661,22 +1665,19 @@ namespace bgfx { namespace gl
 		{
 		}
 
-		void create()
+		bool create()
 		{
 			for (uint32_t ii = 0; ii < BX_COUNTOF(m_query); ++ii)
 			{
 				Query& query = m_query[ii];
-				query.m_ready = false;
-				query.m_frameNum = 0;
-				GL_CHECK(glGenQueries(1, &query.m_begin) );
-				GL_CHECK(glGenQueries(1, &query.m_end) );
+				if (!GL_OPTIONAL_CHECK(QueryAllocation, glGenQueries(1, &query.m_begin) )
+				||  !GL_OPTIONAL_CHECK(QueryAllocation, glGenQueries(1, &query.m_end) ) )
+				{
+					destroy();
+					return false;
+				}
 			}
-
-			for (uint32_t ii = 0; ii < BX_COUNTOF(m_result); ++ii)
-			{
-				Result& result = m_result[ii];
-				result.reset();
-			}
+			return true;
 		}
 
 		void destroy()
@@ -1684,19 +1685,32 @@ namespace bgfx { namespace gl
 			for (uint32_t ii = 0; ii < BX_COUNTOF(m_query); ++ii)
 			{
 				Query& query = m_query[ii];
-				GL_CHECK(glDeleteQueries(1, &query.m_begin) );
-				GL_CHECK(glDeleteQueries(1, &query.m_end) );
+				if (0 != query.m_begin)
+				{
+					GL_QUERY_CHECK(glDeleteQueries(1, &query.m_begin) );
+					query.m_begin = 0;
+				}
+				if (0 != query.m_end)
+				{
+					GL_QUERY_CHECK(glDeleteQueries(1, &query.m_end) );
+					query.m_end = 0;
+				}
 			}
 		}
 
 		uint32_t begin(uint32_t _resultIdx, uint32_t _frameNum)
 		{
+			Result& result = m_result[_resultIdx];
 			while (0 == m_control.reserve(1) )
 			{
-				update();
+				const bool reclaimed = update();
+				if (BX_ENABLED(BGFX_USE_EGL && BX_PLATFORM_LINUX) && !reclaimed)
+				{
+					result.clearSample();
+					return UINT32_MAX;
+				}
 			}
 
-			Result& result = m_result[_resultIdx];
 			++result.m_pending;
 
 			const uint32_t idx = m_control.m_current;
@@ -1710,12 +1724,10 @@ namespace bgfx { namespace gl
 			if (!query.m_valid)
 			{
 				query.m_ready = true;
-				result.m_begin = 0;
-				result.m_end = 0;
-				result.m_frameNum = 0;
 				while (update() )
 				{
 				}
+				result.clearSample();
 				return UINT32_MAX;
 			}
 			return idx;
@@ -1727,14 +1739,25 @@ namespace bgfx { namespace gl
 			query.m_ready = true;
 
 			query.m_valid = GL_QUERY_CHECK(glQueryCounter(query.m_end, GL_TIMESTAMP) );
+			const bool valid = query.m_valid;
 
 			while (update() )
 			{
+			}
+			if (!valid)
+			{
+				m_result[query.m_resultIdx].clearSample();
 			}
 		}
 
 		bool update()
 		{
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+			if (!allowEglGlCall())
+			{
+				return false;
+			}
+#endif
 			if (0 != m_control.getNumUsed() )
 			{
 				Query& query = m_query[m_control.m_read];
@@ -1745,8 +1768,15 @@ namespace bgfx { namespace gl
 				}
 
 				GLint available = GL_FALSE;
-				query.m_valid = query.m_valid
+				const bool checked = query.m_valid
 					&& GL_QUERY_CHECK(glGetQueryObjectiv(query.m_end, GL_QUERY_RESULT_AVAILABLE, &available) );
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+				if (!allowEglGlCall())
+				{
+					return false;
+				}
+#endif
+				query.m_valid = checked;
 				if (query.m_valid && !available)
 				{
 					return false;
@@ -1772,11 +1802,10 @@ namespace bgfx { namespace gl
 
 		struct Result
 		{
-			void reset()
+			void clearSample()
 			{
 				m_begin    = 0;
 				m_end      = 0;
-				m_pending  = 0;
 				m_frameNum = 0;
 			}
 
@@ -1796,9 +1825,9 @@ namespace bgfx { namespace gl
 			bool     m_valid;
 		};
 
-		Result m_result[BGFX_CONFIG_MAX_VIEWS+1];
+		Result m_result[BGFX_CONFIG_MAX_VIEWS+1] = {};
 
-		Query m_query[BGFX_CONFIG_MAX_VIEWS*4];
+		Query m_query[BGFX_CONFIG_MAX_VIEWS*4] = {};
 		bx::RingBufferControl m_control;
 	};
 
@@ -1809,7 +1838,7 @@ namespace bgfx { namespace gl
 		{
 		}
 
-		void create();
+		bool create();
 		void destroy();
 		bool begin(Frame* _render, OcclusionQueryHandle _handle);
 		void end(Frame* _render);
@@ -1817,14 +1846,20 @@ namespace bgfx { namespace gl
 		void invalidate(OcclusionQueryHandle _handle);
 		void fail(Frame* _render, OcclusionQueryHandle _handle);
 		bool m_unavailable[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		uint64_t m_generation[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
+#endif
 
 		struct Query
 		{
 			GLuint m_id;
 			OcclusionQueryHandle m_handle;
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+			uint64_t m_generation;
+#endif
 		};
 
-		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES];
+		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
 		bx::RingBufferControl m_control;
 	};
 

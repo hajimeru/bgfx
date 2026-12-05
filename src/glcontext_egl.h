@@ -55,7 +55,8 @@ namespace bgfx { namespace gl
 
 		void create(const Resolution& _resolution);
 		void destroy();
-		void resize(const Resolution& _resolution);
+		int32_t resize(const Resolution& _resolution);
+		int32_t applySwapInterval();
 
 		uint64_t getCaps() const;
 		SwapChainGL* createSwapChain(void* _nwh, int32_t _width, int32_t _height);
@@ -66,7 +67,7 @@ namespace bgfx { namespace gl
 
 		void import();
 #if BX_PLATFORM_LINUX
-		int32_t swapStatus(SwapChainGL* _swapChain = NULL);
+		int32_t swapStatus(SwapChainGL* _swapChain = NULL, const char** _operation = NULL);
 		void abandon();
 		bool m_contextLost = false;
 		void* currentContext() const;
