@@ -77,6 +77,7 @@ namespace bgfx
 	void notifyOpenGLFault(const OpenGLFault& _fault);
 	void notifyScreenshotFailure(FrameBufferHandle _handle, const char* _token);
 	void notifyReadbackFailure(const void* _data);
+	void notifyReadbackFailure(const void* _data, uint32_t _fault, uint32_t _frame);
 
 	inline bool operator==(const VertexLayoutHandle& _lhs, const VertexLayoutHandle& _rhs) { return _lhs.idx == _rhs.idx; }
 	inline bool operator==(const UniformHandle& _lhs,    const UniformHandle&    _rhs) { return _lhs.idx == _rhs.idx; }
@@ -1082,6 +1083,7 @@ namespace bgfx
 			ClearTexture,
 			ResizeTexture,
 			CreateFrameBuffer,
+			ResizeWindowFrameBuffer,
 			CreateUniform,
 			UpdateViewName,
 			InvalidateOcclusionQuery,
@@ -1125,6 +1127,17 @@ namespace bgfx
 		{
 			align(BX_ALIGNOF(Type) );
 			write(reinterpret_cast<const uint8_t*>(&_in), sizeof(Type) );
+		}
+
+		void writeMemory(const Memory* _memory, bool _texture = false)
+		{
+#if BX_PLATFORM_LINUX
+			align(BX_ALIGNOF(const Memory*) );
+			m_memoryPayloads.push_back({m_pos, _texture});
+#else
+			BX_UNUSED(_texture);
+#endif
+			write(_memory);
 		}
 
 		void write(const bx::StringView& _str)
@@ -1190,6 +1203,9 @@ namespace bgfx
 		{
 			m_pos = 0;
 			m_size = 0;
+#if BX_PLATFORM_LINUX
+			m_memoryPayloads.clear();
+#endif
 		}
 
 		void finish()
@@ -1211,6 +1227,14 @@ namespace bgfx
 		uint32_t m_size;
 		uint32_t m_capacity;
 		uint32_t m_minCapacity;
+#if BX_PLATFORM_LINUX
+		struct MemoryPayload
+		{
+			uint32_t offset;
+			bool texture;
+		};
+		stl::vector<MemoryPayload> m_memoryPayloads;
+#endif
 	};
 
 	//
@@ -3186,6 +3210,10 @@ namespace bgfx
 			m_capture = false;
 			m_flush   = false;
 			m_numScreenShots = 0;
+#if BX_PLATFORM_LINUX
+			m_readbackCommands.clear();
+			m_shutdownRenderer = false;
+#endif
 			m_frameNum = frameNum;
 		}
 
@@ -3334,6 +3362,15 @@ namespace bgfx
 
 		CommandBuffer m_cmdPre;
 		CommandBuffer m_cmdPost;
+#if BX_PLATFORM_LINUX
+		struct ReadbackCommand
+		{
+			uint32_t offset;
+			const void* destination;
+		};
+		stl::vector<ReadbackCommand> m_readbackCommands;
+		bool m_shutdownRenderer;
+#endif
 
 		template<typename Ty, uint32_t Max>
 		struct FreeHandle
@@ -4564,6 +4601,7 @@ namespace bgfx
 		virtual void dbgTextRenderBegin(TextVideoMemBlitter& _blitter) = 0;
 		virtual void dbgTextRender(TextVideoMemBlitter& _blitter, uint32_t _numIndices) = 0;
 		virtual void dbgTextRenderEnd(TextVideoMemBlitter& _blitter) = 0;
+		virtual void resizeWindowFrameBuffer(FrameBufferHandle, uint16_t, uint16_t) {}
 	};
 
 	inline RendererContextI::~RendererContextI()
@@ -4821,7 +4859,7 @@ namespace bgfx
 
 				CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::CreateIndexBuffer);
 				cmdbuf.write(handle);
-				cmdbuf.write(_mem);
+				cmdbuf.writeMemory(_mem);
 				cmdbuf.write(_flags);
 
 				setDebugNameForHandle(handle);
@@ -4939,7 +4977,7 @@ namespace bgfx
 
 				CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::CreateVertexBuffer);
 				cmdbuf.write(handle);
-				cmdbuf.write(_mem);
+				cmdbuf.writeMemory(_mem);
 				cmdbuf.write(layoutHandle);
 				cmdbuf.write(_flags);
 
@@ -5139,7 +5177,7 @@ namespace bgfx
 			cmdbuf.write(dib.m_handle);
 			cmdbuf.write(offset);
 			cmdbuf.write(size);
-			cmdbuf.write(_mem);
+			cmdbuf.writeMemory(_mem);
 		}
 
 		BGFX_API_FUNC(void destroyDynamicIndexBuffer(DynamicIndexBufferHandle _handle) )
@@ -5338,7 +5376,7 @@ namespace bgfx
 			cmdbuf.write(dvb.m_handle);
 			cmdbuf.write(offset);
 			cmdbuf.write(size);
-			cmdbuf.write(_mem);
+			cmdbuf.writeMemory(_mem);
 		}
 
 		BGFX_API_FUNC(void destroyDynamicVertexBuffer(DynamicVertexBufferHandle _handle) )
@@ -5727,7 +5765,7 @@ namespace bgfx
 
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::CreateShader);
 			cmdbuf.write(handle);
-			cmdbuf.write(_mem);
+			cmdbuf.writeMemory(_mem);
 
 			setDebugNameForHandle(handle);
 
@@ -6057,7 +6095,7 @@ namespace bgfx
 
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::CreateTexture);
 			cmdbuf.write(handle);
-			cmdbuf.write(_mem);
+			cmdbuf.writeMemory(_mem, true);
 			cmdbuf.write(_flags);
 			cmdbuf.write(_skip);
 			cmdbuf.write(_external);
@@ -6121,6 +6159,9 @@ namespace bgfx
 			BX_ASSERT(_layer < numLayers, "Invalid layer: %d num layers: %d", _layer, numLayers);
 			BX_UNUSED(ref, numLayers);
 
+#if BX_PLATFORM_LINUX
+			m_submit->m_readbackCommands.push_back({m_submit->m_cmdPost.m_pos, _data});
+#endif
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::ReadTexture);
 			cmdbuf.write(_handle);
 			cmdbuf.write(_data);
@@ -6277,7 +6318,7 @@ namespace bgfx
 			cmdbuf.write(_z);
 			cmdbuf.write(_depth);
 			cmdbuf.write(_pitch);
-			cmdbuf.write(_mem);
+			cmdbuf.writeMemory(_mem);
 		}
 
 		BGFX_API_FUNC(void clearTexture(TextureHandle _handle, uint8_t _mip, uint8_t _numMips, uint16_t _layer, uint16_t _numLayers) )
@@ -6325,6 +6366,7 @@ namespace bgfx
 				}
 
 				fbr.m_window = false;
+				m_windowFrameBufferGeneration[handle.idx] = 0;
 				bx::memSet(fbr.un.m_th, 0xff, sizeof(fbr.un.m_th) );
 
 				for (uint32_t ii = 0; ii < _num; ++ii)
@@ -6367,6 +6409,13 @@ namespace bgfx
 				cmdbuf.write(_depthFormat);
 
 				FrameBufferRef& fbr = m_frameBufferRef[handle.idx];
+				uint32_t& generation = m_windowFrameBufferGeneration[handle.idx];
+				generation = ++m_nextWindowFrameBufferGeneration;
+				if (0 == generation)
+				{
+					generation = ++m_nextWindowFrameBufferGeneration;
+				}
+				cmdbuf.write(generation);
 				fbr.m_width  = _width;
 				fbr.m_height = _height;
 				fbr.m_window = true;
@@ -6374,6 +6423,39 @@ namespace bgfx
 			}
 
 			return handle;
+		}
+
+		uint32_t windowFrameBufferGeneration(FrameBufferHandle _handle, void* _nwh) const
+		{
+			if (_handle.idx >= BGFX_CONFIG_MAX_FRAME_BUFFERS
+			||  !m_frameBufferHandle.isValid(_handle.idx) )
+			{
+				return 0;
+			}
+			const FrameBufferRef& fbr = m_frameBufferRef[_handle.idx];
+			return fbr.m_window && fbr.un.m_nwh == _nwh ? m_windowFrameBufferGeneration[_handle.idx] : 0;
+		}
+
+		BGFX_API_FUNC(uint32_t getWindowFrameBufferGeneration(FrameBufferHandle _handle, void* _nwh) )
+		{
+			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			return windowFrameBufferGeneration(_handle, _nwh);
+		}
+
+		BGFX_API_FUNC(bool resizeWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint16_t _width, uint16_t _height) )
+		{
+			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			const uint32_t generation = windowFrameBufferGeneration(_handle, _nwh);
+			if (RendererType::Vulkan != g_caps.rendererType || 0 == generation)
+			{
+				return false;
+			}
+			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::ResizeWindowFrameBuffer);
+			cmdbuf.write(_handle);
+			cmdbuf.write(generation);
+			cmdbuf.write(_width);
+			cmdbuf.write(_height);
+			return true;
 		}
 
 		BGFX_API_FUNC(void setName(FrameBufferHandle _handle, const bx::StringView& _name) )
@@ -6417,6 +6499,7 @@ namespace bgfx
 
 			FrameBufferRef& fbr = m_frameBufferRef[_handle.idx];
 			fbr.m_name.clear();
+			m_windowFrameBufferGeneration[_handle.idx] = 0;
 
 			if (!fbr.m_window)
 			{
@@ -6777,7 +6860,8 @@ namespace bgfx
 	void retireRemovedRenderer();
 		RenderFrame::Enum renderFrame(int32_t _msecs = -1);
 		void flushTextureUpdateBatch(CommandBuffer& _cmdbuf);
-		void rendererExecCommands(CommandBuffer& _cmdbuf);
+		void rendererExecCommands(CommandBuffer& _cmdbuf, uint32_t _offset = 0, uint32_t _deferredFault = 0);
+		bool runResourceCommands(CommandBuffer& _cmdbuf, bool _post);
 
 #if BGFX_CONFIG_MULTITHREADED
 		void apiSemPost()
@@ -6990,8 +7074,22 @@ namespace bgfx
 		bool m_flipped;
 		bool m_flushPrevFrame;
 
+#if BX_PLATFORM_LINUX
+		// Deferred resource payloads are owned by these command streams until dispatch.
+		struct DeferredResourceCommands
+		{
+			CommandBuffer* buffer;
+			uint32_t fault;
+		};
+		stl::vector<DeferredResourceCommands> m_deferredResources;
+		bool m_closeRenderer = false;
+#endif
+
 		typedef UpdateBatchT<256> TextureUpdateBatch;
 		BX_ALIGN_DECL_CACHE_LINE(TextureUpdateBatch m_textureUpdateBatch);
+		uint32_t m_nextWindowFrameBufferGeneration = 0;
+		uint32_t m_windowFrameBufferGeneration[BGFX_CONFIG_MAX_FRAME_BUFFERS] = {};
+		uint32_t m_renderWindowFrameBufferGeneration[BGFX_CONFIG_MAX_FRAME_BUFFERS] = {};
 	};
 
 #undef BGFX_API_FUNC

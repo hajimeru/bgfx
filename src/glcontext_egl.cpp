@@ -152,7 +152,9 @@ WL_EGL_IMPORT
 	{
 		SwapChainGL(EGLDisplay _display, EGLConfig _config, EGLContext _context, EGLNativeWindowType _nwh, int32_t _width, int32_t _height)
 			: m_nwh(_nwh)
+			, m_context(EGL_NO_CONTEXT)
 			, m_display(_display)
+			, m_surface(EGL_NO_SURFACE)
 #	if BX_PLATFORM_LINUX
 			, m_eglWindow(NULL)
 #	endif
@@ -175,12 +177,41 @@ WL_EGL_IMPORT
 					// A wl_surface needs to be first wrapped in a wl_egl_window
 					// before it can be used to create the EGLSurface.
 					m_eglWindow = wl_egl_window_create( (wl_surface*)_nwh, _width, _height);
+					if (NULL == m_eglWindow)
+					{
+						m_result = EGL_BAD_ALLOC;
+						m_operation = "wl_egl_window_create";
+						return;
+					}
 					_nwh = (EGLNativeWindowType) m_eglWindow;
 				}
 #	endif
 				m_surface = eglCreateWindowSurface(m_display, _config, _nwh, NULL);
 			}
 
+#if BX_PLATFORM_LINUX
+			if (EGL_NO_SURFACE == m_surface)
+			{
+				fail(EGLNativeWindowType(0) == _nwh ? "eglCreatePbufferSurface" : "eglCreateWindowSurface", EGL_BAD_SURFACE);
+				return;
+			}
+			m_context = eglCreateContext(m_display, _config, _context, s_contextAttrs);
+			if (EGL_NO_CONTEXT == m_context)
+			{
+				fail("eglCreateContext", EGL_BAD_CONTEXT);
+				return;
+			}
+			if (EGL_TRUE != makeCurrent() )
+			{
+				fail("eglMakeCurrent", EGL_BAD_CONTEXT);
+				return;
+			}
+			if (EGL_TRUE != eglMakeCurrent(m_display, previousDraw, previousRead, previousContext) )
+			{
+				fail("eglMakeCurrent (restore)", EGL_BAD_CONTEXT);
+				m_restoreFailed = true;
+			}
+#else
 			BGFX_FATAL(m_surface != EGL_NO_SURFACE, Fatal::UnableToInitialize, "Failed to create surface.");
 
 			m_context = eglCreateContext(m_display, _config, _context, s_contextAttrs);
@@ -199,27 +230,27 @@ WL_EGL_IMPORT
 				, "Failed to restore EGL context after creating a swap chain: 0x%x"
 				, eglGetError()
 				);
+#endif
 		}
 
 		~SwapChainGL()
 		{
 #	if BX_PLATFORM_LINUX
-			if (m_contextLost)
+			if (EGL_NO_CONTEXT != m_context && EGL_TRUE != eglDestroyContext(m_display, m_context))
 			{
-				eglDestroyContext(m_display, m_context);
-				eglDestroySurface(m_display, m_surface);
+				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL operation=eglDestroyContext error=0x%x\n", eglGetError());
 			}
-			else
-#	endif
+			if (EGL_NO_SURFACE != m_surface && EGL_TRUE != eglDestroySurface(m_display, m_surface))
 			{
-				EGL_CHECK(eglDestroyContext(m_display, m_context) );
-				EGL_CHECK(eglDestroySurface(m_display, m_surface) );
+				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL operation=eglDestroySurface error=0x%x\n", eglGetError());
 			}
-#	if BX_PLATFORM_LINUX
 			if (m_eglWindow)
 			{
 				wl_egl_window_destroy(m_eglWindow);
 			}
+#	else
+			EGL_CHECK(eglDestroyContext(m_display, m_context) );
+			EGL_CHECK(eglDestroySurface(m_display, m_surface) );
 #	endif
 		}
 
@@ -239,7 +270,16 @@ WL_EGL_IMPORT
 		EGLSurface m_surface;
 #	if BX_PLATFORM_LINUX
 		wl_egl_window *m_eglWindow;
-		bool m_contextLost = false;
+		EGLint m_result = EGL_SUCCESS;
+		const char* m_operation = NULL;
+		bool m_restoreFailed = false;
+
+		void fail(const char* _operation, EGLint _fallback)
+		{
+			const EGLint result = eglGetError();
+			m_result = EGL_SUCCESS == result ? _fallback : result;
+			m_operation = _operation;
+		}
 #	endif
 	};
 
@@ -644,6 +684,11 @@ WL_EGL_IMPORT
 			if (m_contextLost)
 			{
 				eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+				if (NULL != m_retiringSwapChain)
+				{
+					bx::deleteObject(g_allocator, m_retiringSwapChain);
+					m_retiringSwapChain = NULL;
+				}
 				eglDestroyContext(m_display, m_context);
 				eglDestroySurface(m_display, m_surface);
 			}
@@ -770,20 +815,74 @@ WL_EGL_IMPORT
 
 	SwapChainGL* GlContext::createSwapChain(void* _nwh, int32_t _width, int32_t _height)
 	{
+#if BX_PLATFORM_LINUX
+		int32_t result;
+		const char* operation;
+		bool restoreFailed;
+		return createSwapChainStatus(_nwh, _width, _height, result, operation, restoreFailed);
+#else
 		return BX_NEW(g_allocator, SwapChainGL)(m_display, m_config, m_context, (EGLNativeWindowType)_nwh, _width, _height);
+#endif
 	}
 
 	void GlContext::destroySwapChain(SwapChainGL* _swapChain)
 	{
+#if BX_PLATFORM_LINUX
+		destroySwapChainStatus(_swapChain);
+#else
 		if (m_current == _swapChain)
 		{
 			makeCurrent(NULL);
 		}
-#if BX_PLATFORM_LINUX
-		_swapChain->m_contextLost = m_contextLost;
-#endif
 		bx::deleteObject(g_allocator, _swapChain);
+#endif
 	}
+
+#if BX_PLATFORM_LINUX
+	SwapChainGL* GlContext::createSwapChainStatus(void* _nwh, int32_t _width, int32_t _height, int32_t& _result, const char*& _operation, bool& _restoreFailed)
+	{
+		SwapChainGL* candidate = BX_NEW(g_allocator, SwapChainGL)(m_display, m_config, m_context, (EGLNativeWindowType)_nwh, _width, _height);
+		_result = candidate->m_result;
+		_operation = candidate->m_operation;
+		_restoreFailed = candidate->m_restoreFailed;
+		if (EGL_SUCCESS == _result)
+		{
+			return candidate;
+		}
+		if (EGL_NO_CONTEXT != candidate->m_context && candidate->m_context == eglGetCurrentContext())
+		{
+			BX_ASSERT(NULL == m_retiringSwapChain, "A failed EGL window is already pending cleanup.");
+			m_retiringSwapChain = candidate;
+		}
+		else
+		{
+			bx::deleteObject(g_allocator, candidate);
+		}
+		return NULL;
+	}
+
+	int32_t GlContext::destroySwapChainStatus(SwapChainGL* _swapChain)
+	{
+		int32_t result = EGL_SUCCESS;
+		if (!m_contextLost && _swapChain->m_context == eglGetCurrentContext())
+		{
+			result = makeCurrentStatus(NULL);
+			if (EGL_SUCCESS != result)
+			{
+				BX_ASSERT(NULL == m_retiringSwapChain, "A failed EGL window is already pending cleanup.");
+				m_retiringSwapChain = _swapChain;
+				m_current = NULL;
+				return result;
+			}
+		}
+		if (m_current == _swapChain)
+		{
+			m_current = NULL;
+		}
+		bx::deleteObject(g_allocator, _swapChain);
+		return result;
+	}
+#endif
 
 	void GlContext::swap(SwapChainGL* _swapChain)
 	{
@@ -810,7 +909,19 @@ WL_EGL_IMPORT
 
 	int32_t GlContext::makeCurrentStatus(SwapChainGL* _swapChain)
 	{
-		if (m_current != _swapChain)
+#if BX_PLATFORM_LINUX
+		if (m_contextLost)
+		{
+			return EGL_CONTEXT_LOST;
+		}
+		const EGLSurface surface = NULL != _swapChain ? _swapChain->m_surface : m_surface;
+		const bool actualMismatch = NULL != m_display && m_current == _swapChain
+			&& (contextFor(_swapChain) != eglGetCurrentContext()
+				|| surface != eglGetCurrentSurface(EGL_DRAW) || surface != eglGetCurrentSurface(EGL_READ));
+#else
+		const bool actualMismatch = false;
+#endif
+		if (m_current != _swapChain || actualMismatch)
 		{
 			EGLBoolean madeCurrent = EGL_TRUE;
 			if (NULL != _swapChain)
@@ -831,6 +942,11 @@ WL_EGL_IMPORT
 			m_current = _swapChain;
 #if BX_PLATFORM_LINUX
 			recordEglGlState("make-current", eglGetCurrentContext(), contextFor(_swapChain), 0);
+			if (NULL != m_retiringSwapChain && eglGetCurrentContext() != m_retiringSwapChain->m_context)
+			{
+				bx::deleteObject(g_allocator, m_retiringSwapChain);
+				m_retiringSwapChain = NULL;
+			}
 #endif
 
 			// eglSwapInterval is per-surface and must follow the surface switch.

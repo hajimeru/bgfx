@@ -3741,15 +3741,16 @@ namespace bgfx { namespace gl
 		}
 
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
-		uint32_t retireEglContext(int32_t _error, FrameBufferHandle _handle, const char* _phase, bool _mainUnavailable = false)
+		uint32_t retireEglContext(int32_t _error, FrameBufferHandle _handle, const char* _phase)
 		{
-			if (EGL_CONTEXT_LOST != _error && !_mainUnavailable)
+			if (EGL_CONTEXT_LOST != _error)
 			{
 				return 0;
 			}
 
 			BGFX_FATAL(!isEglGlStrict(), Fatal::DebugCheck, "EGL context failure: 0x%x", _error);
-			const uint32_t fault = ++s_eglFaultSerial;
+			const uint32_t fault = 0 != m_eglMainBindFault ? m_eglMainBindFault : ++s_eglFaultSerial;
+			m_eglMainBindFault = fault;
 			bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u phase=%s action=retire-device error=0x%x window=%u frame=%u actualContext=%p expectedContext=%p\n"
 				, fault, _phase, _error, _handle.idx, m_eglFrameNum, m_glctx.currentContext(), m_glctx.contextFor(NULL)
 				);
@@ -3758,8 +3759,32 @@ namespace bgfx { namespace gl
 			return fault;
 		}
 
+		void deferMainEglContext(int32_t _error, const char* _phase, uint32_t _fault = 0)
+		{
+			if (0 == m_eglMainBindFault)
+			{
+				m_eglMainBindFault = 0 != _fault ? _fault : ++s_eglFaultSerial;
+			}
+			if (EGL_CONTEXT_LOST == _error)
+			{
+				retireEglContext(_error, BGFX_INVALID_HANDLE, _phase);
+			}
+			else
+			{
+				BGFX_FATAL(!isEglGlStrict(), Fatal::DebugCheck, "EGL main eglMakeCurrent failed: 0x%x", _error);
+				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u phase=%s operation=eglMakeCurrent error=0x%x action=defer-main-bind frame=%u actualContext=%p expectedContext=%p\n"
+					, m_eglMainBindFault, _phase, _error, m_eglFrameNum, m_glctx.currentContext(), m_glctx.contextFor(NULL));
+			}
+			m_eglMainBindFailedFrame = m_eglFrameNum;
+			suppressEglFrameOutput(m_eglMainBindFault);
+		}
+
 		bool bindMainEglContext(const char* _phase)
 		{
+			if (0 != m_eglMainBindFault && m_eglMainBindFailedFrame == m_eglFrameNum)
+			{
+				return false;
+			}
 			int32_t result = m_glctx.makeCurrentStatus(NULL);
 			if (EGL_SUCCESS != result && EGL_CONTEXT_LOST != result)
 			{
@@ -3768,10 +3793,51 @@ namespace bgfx { namespace gl
 			}
 			if (EGL_SUCCESS != result)
 			{
-				suppressEglFrameOutput(retireEglContext(result, BGFX_INVALID_HANDLE, _phase, true) );
+				deferMainEglContext(result, _phase);
 				return false;
 			}
+			if (0 != m_eglMainBindFault)
+			{
+				const uint32_t id = m_eglMainBindFault;
+				m_eglMainBindFault = 0;
+				m_fbh = BGFX_INVALID_HANDLE;
+				m_fbDiscard = BGFX_CLEAR_NONE;
+				m_rtMsaa = false;
+				m_currentFbo = m_backBufferFbo;
+				EglGlFaultScope scope;
+				scope.begin(m_glctx, "resume-main-bind", m_eglFrameNum, UINT16_MAX, kInvalidHandle, NULL, m_currentFbo, m_vao);
+				GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_currentFbo) );
+				if (0 == m_vao)
+				{
+					createVertexArray(false);
+				}
+				m_eglPendingAnnotationFault = scope.finish();
+				m_eglFrameResourceFault = m_eglPendingAnnotationFault;
+				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=resume-main-bind frame=%u actualContext=%p expectedContext=%p\n"
+					, id, m_eglFrameNum, m_glctx.currentContext(), m_glctx.contextFor(NULL));
+			}
 			return true;
+		}
+
+		uint32_t prepareResourceCommands(uint32_t _frame, const char* _phase)
+		{
+			m_eglFrameNum = _frame;
+			if (m_vaoOnSwapChain && 0 != m_eglMainBindFault)
+			{
+				destroyVertexArray();
+			}
+			bindMainEglContext(_phase);
+			return m_eglMainBindFault;
+		}
+
+		uint32_t resourceContextFault() const
+		{
+			return m_eglMainBindFault;
+		}
+
+		void abandonResourceContext()
+		{
+			m_glctx.abandon();
 		}
 
 		void flipEglWindow(FrameBufferHandle _handle, FrameBufferGL& _fb)
@@ -4235,14 +4301,62 @@ namespace bgfx { namespace gl
 		void createFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint32_t _width, uint32_t _height, TextureFormat::Enum _format, TextureFormat::Enum _depthFormat) override
 		{
 			BX_UNUSED(_format, _depthFormat);
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+			createEglWindowFrameBuffer(_handle, _nwh, _width, _height, 0, 0);
+#else
 			uint16_t denseIdx = m_numWindows++;
 			m_windows[denseIdx] = _handle;
 			m_frameBuffers[_handle.idx].create(denseIdx, _nwh, _width, _height);
-#if BGFX_USE_EGL && BX_PLATFORM_LINUX
-			m_frameBuffers[_handle.idx].m_eglWindowGeneration = ++m_eglNextWindowGeneration;
-			notifyEglFault(OpenGLFaultAction::AttachWindow, 0, _handle);
 #endif
 		}
+
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		void createEglWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint32_t _width, uint32_t _height, uint32_t _generation, uint32_t _deferredFault)
+		{
+			FrameBufferGL& fb = m_frameBuffers[_handle.idx];
+			fb.m_eglWindowGeneration = 0 != _generation ? _generation : ++m_eglNextWindowGeneration;
+			fb.m_eglNativeWindow = uintptr_t(_nwh);
+			int32_t result = EGL_SUCCESS;
+			const char* operation = NULL;
+			bool restoreFailed = false;
+			if (0 == _deferredFault)
+			{
+				fb.m_swapChain = m_glctx.createSwapChainStatus(_nwh, _width, _height, result, operation, restoreFailed);
+			}
+			if (NULL == fb.m_swapChain)
+			{
+				const uint32_t id = 0 != _deferredFault ? _deferredFault : ++s_eglFaultSerial;
+				fb.m_eglResourceFault = id;
+				if (0 == _deferredFault)
+				{
+					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u phase=window-create error=0x%x operation=%s action=reject-window-create window=%u frame=%u window_generation=%u native_window=%" PRIuPTR "\n"
+						, id, result, operation, _handle.idx, m_eglFrameNum, fb.m_eglWindowGeneration, fb.m_eglNativeWindow);
+				}
+				else
+				{
+					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=reject-window-create reason=deferred-native-window window=%u frame=%u window_generation=%u\n"
+						, id, _handle.idx, m_eglFrameNum, fb.m_eglWindowGeneration);
+				}
+				notifyEglFault(OpenGLFaultAction::FailWindowCreation, id, _handle);
+				if (restoreFailed || EGL_CONTEXT_LOST == result)
+				{
+					deferMainEglContext(result, "window-create-restore-main", id);
+				}
+				else if (0 == _deferredFault)
+				{
+					BGFX_FATAL(!isEglGlStrict(), Fatal::DebugCheck, "%s failed while creating EGL window: 0x%x", operation, result);
+				}
+				return;
+			}
+			fb.m_width = _width;
+			fb.m_height = _height;
+			fb.m_numTh = 0;
+			fb.m_eglResourceFault = 0;
+			fb.m_denseIdx = m_numWindows++;
+			m_windows[fb.m_denseIdx] = _handle;
+			notifyEglFault(OpenGLFaultAction::AttachWindow, 0, _handle);
+		}
+#endif
 
 		void destroyFrameBuffer(FrameBufferHandle _handle) override
 		{
@@ -4317,11 +4431,12 @@ namespace bgfx { namespace gl
 			{
 				const FrameBufferGL& frameBuffer = m_frameBuffers[_handle.idx];
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
-				if (frameBuffer.m_eglFrameFailed)
+				if (frameBuffer.m_eglFrameFailed || 0 != frameBuffer.m_eglResourceFault)
 				{
+					const uint32_t id = 0 != frameBuffer.m_eglResourceFault ? frameBuffer.m_eglResourceFault : frameBuffer.m_eglLastWindowFault;
 					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-window-screenshot window=%u\n"
-						, frameBuffer.m_eglLastWindowFault, _handle.idx);
-					notifyEglFault(OpenGLFaultAction::FailScreenshot, frameBuffer.m_eglLastWindowFault, _handle, _filePath);
+						, id, _handle.idx);
+					notifyEglFault(OpenGLFaultAction::FailScreenshot, id, _handle, _filePath);
 					return;
 				}
 #endif
@@ -4348,10 +4463,15 @@ namespace bgfx { namespace gl
 			}
 #endif
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
-			const int32_t bindError = m_glctx.makeCurrentStatus(swapChain);
+			if (NULL == swapChain && !bindMainEglContext("screenshot-make-current") )
+			{
+				notifyEglFault(OpenGLFaultAction::FailScreenshot, m_eglMainBindFault, _handle, _filePath);
+				return;
+			}
+			const int32_t bindError = NULL != swapChain ? m_glctx.makeCurrentStatus(swapChain) : EGL_SUCCESS;
 			if (EGL_SUCCESS != bindError)
 			{
-				uint32_t id = retireEglContext(bindError, _handle, "screenshot-make-current", NULL == swapChain);
+				uint32_t id = retireEglContext(bindError, _handle, "screenshot-make-current");
 				if (0 == id)
 				{
 					id = ++s_eglFaultSerial;
@@ -4738,6 +4858,7 @@ namespace bgfx { namespace gl
 				m_vaoOnSwapChain = _swapChain;
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 				void* context = m_glctx.currentContext();
+				m_eglVaoContext = context;
 				recordEglGlState("create-vao", context, context, m_vao);
 #endif
 			}
@@ -4749,9 +4870,12 @@ namespace bgfx { namespace gl
 			{
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 				void* context = m_glctx.currentContext();
-				recordEglGlState("delete-vao", context, context, m_vao);
+				recordEglGlState("delete-vao", context, m_eglVaoContext, m_vao);
+				if (context == m_eglVaoContext && !m_glctx.m_contextLost)
 #endif
-				GL_CHECK(glDeleteVertexArrays(1, &m_vao) );
+				{
+					GL_CHECK(glDeleteVertexArrays(1, &m_vao) );
+				}
 				m_vao = 0;
 			}
 			m_vaoOnSwapChain = false;
@@ -4773,7 +4897,7 @@ namespace bgfx { namespace gl
 #else
 			m_glctx.makeCurrent(NULL);
 #endif
-			if (replaceVao)
+			if (replaceVao && 0 == m_vao)
 			{
 				createVertexArray(false);
 			}
@@ -4788,7 +4912,7 @@ namespace bgfx { namespace gl
 			const OpenGLFault status =
 			{
 				_action, _id, m_eglFrameNum, m_eglView, _handle.idx,
-				NULL != fb ? m_glctx.nativeWindowFor(fb->m_swapChain) : 0,
+				NULL != fb ? fb->m_eglNativeWindow : 0,
 				NULL != fb ? fb->m_eglWindowGeneration : 0,
 				_screenshot, _readback,
 			};
@@ -6037,6 +6161,9 @@ namespace bgfx { namespace gl
 		uint32_t m_eglFrameResourceFault = 0;
 		uint32_t m_eglPendingAnnotationFault = 0;
 		uint32_t m_eglMainOutputFault = 0;
+		uint32_t m_eglMainBindFault = 0;
+		uint32_t m_eglMainBindFailedFrame = UINT32_MAX;
+		void* m_eglVaoContext = NULL;
 		uint32_t m_eglFrameNum = 0;
 		uint32_t m_eglNextWindowGeneration = 0;
 		uint16_t m_eglView = UINT16_MAX;
@@ -8877,7 +9004,15 @@ namespace bgfx { namespace gl
 
 		if (NULL != m_swapChain)
 		{
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+			const int32_t result = s_renderGL->m_glctx.destroySwapChainStatus(m_swapChain);
+			if (EGL_SUCCESS != result)
+			{
+				s_renderGL->deferMainEglContext(result, "window-destroy-restore-main");
+			}
+#else
 			s_renderGL->m_glctx.destroySwapChain(m_swapChain);
+#endif
 			m_swapChain = NULL;
 		}
 
@@ -8888,6 +9023,8 @@ namespace bgfx { namespace gl
 		m_numTh = 0;
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 		m_eglResourceFault = 0;
+		m_eglWindowGeneration = 0;
+		m_eglNativeWindow = 0;
 		m_eglLastWindowFault = 0;
 		m_eglLastPresentFault = 0;
 		m_eglPresentFailures = 0;
@@ -9775,7 +9912,7 @@ namespace bgfx { namespace gl
 						resolutionHeight = _render->m_resolution.height;
 						resolutionHeight = setFrameBuffer(fbh, resolutionHeight, discardFlags);
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
-						if (m_glctx.m_contextLost)
+						if (0 != m_eglMainBindFault || m_glctx.m_contextLost)
 						{
 							return;
 						}
@@ -11229,3 +11366,48 @@ namespace bgfx { namespace gl
 } /* namespace gl */ } // namespace bgfx
 
 #endif // (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
+
+#if BX_PLATFORM_LINUX
+namespace bgfx { namespace gl
+{
+	uint32_t prepareEglResourceCommands(uint32_t _frame, const char* _phase)
+	{
+#if BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
+		return NULL != s_renderGL ? s_renderGL->prepareResourceCommands(_frame, _phase) : 0;
+#else
+		BX_UNUSED(_frame, _phase);
+		return 0;
+#endif
+	}
+
+	uint32_t eglResourceContextFault()
+	{
+#if BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
+		return NULL != s_renderGL ? s_renderGL->resourceContextFault() : 0;
+#else
+		return 0;
+#endif
+	}
+
+	void abandonEglResourceContext()
+	{
+#if BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
+		s_renderGL->abandonResourceContext();
+#endif
+	}
+
+	bool createEglWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint32_t _width, uint32_t _height, uint32_t _generation, uint32_t _deferredFault)
+	{
+#if BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
+		if (NULL != s_renderGL)
+		{
+			s_renderGL->createEglWindowFrameBuffer(_handle, _nwh, _width, _height, _generation, _deferredFault);
+			return true;
+		}
+#else
+		BX_UNUSED(_handle, _nwh, _width, _height, _generation, _deferredFault);
+#endif
+		return false;
+	}
+} }
+#endif

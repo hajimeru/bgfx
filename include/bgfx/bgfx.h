@@ -2431,6 +2431,7 @@ namespace bgfx
 	void setDebug(uint32_t _debug);
 
 #define BGFX_HAS_OPENGL_FAULT_CALLBACK 1
+#define BGFX_HAS_EGL_WINDOW_CREATION_STATUS 1
 
 	/// Disposition of an OpenGL/EGL operation that failed on the render thread.
 	enum class OpenGLFaultAction : uint8_t
@@ -2443,6 +2444,7 @@ namespace bgfx
 		RetireDevice,
 		AttachWindow,
 		FailReadback,
+		FailWindowCreation,
 	};
 
 	struct OpenGLFault
@@ -3547,6 +3549,18 @@ namespace bgfx
 		, TextureFormat::Enum _format = TextureFormat::Count
 		, TextureFormat::Enum _depthFormat = TextureFormat::Count
 		);
+
+#define BGFX_HAS_WINDOW_FRAMEBUFFER_RESIZE 1
+
+	/// Queue resize of a Vulkan window framebuffer without replacing its handle.
+	/// The native window must still match the window used when creating the handle.
+	/// Width and height are physical pixels. A zero extent suspends acquisition.
+	/// Returns false when this renderer or framebuffer cannot accept the request.
+	/// The active swapchain dimensions are selected by the render thread.
+	bool resizeWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint16_t _width, uint16_t _height);
+
+	/// Return the current allocation generation, or zero for an invalid or mismatched window.
+	uint32_t getWindowFrameBufferGeneration(FrameBufferHandle _handle, void* _nwh);
 
 	/// Set frame buffer debug name.
 	///

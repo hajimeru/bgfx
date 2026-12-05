@@ -660,7 +660,12 @@ namespace bgfx
 
 	void notifyReadbackFailure(const void* _data)
 	{
-		notifyOpenGLFault({ OpenGLFaultAction::FailReadback, 0, 0, kInvalidHandle, kInvalidHandle, 0, 0, NULL, _data });
+		notifyReadbackFailure(_data, 0, 0);
+	}
+
+	void notifyReadbackFailure(const void* _data, uint32_t _fault, uint32_t _frame)
+	{
+		notifyOpenGLFault({ OpenGLFaultAction::FailReadback, _fault, _frame, kInvalidHandle, kInvalidHandle, 0, 0, NULL, _data });
 	}
 
 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...)
@@ -2597,6 +2602,9 @@ namespace bgfx
 
 	void Context::shutdown()
 	{
+#if BX_PLATFORM_LINUX
+		m_submit->m_shutdownRenderer = true;
+#endif
 		getCommandBuffer(CommandBuffer::RendererShutdownBegin);
 		frame();
 
@@ -2995,6 +3003,100 @@ namespace bgfx
 		}
 	}
 
+#if BX_PLATFORM_LINUX
+	namespace gl
+	{
+		uint32_t prepareEglResourceCommands(uint32_t _frame, const char* _phase);
+		uint32_t eglResourceContextFault();
+		void abandonEglResourceContext();
+		bool createEglWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint32_t _width, uint32_t _height, uint32_t _generation, uint32_t _deferredFault);
+	}
+
+	static const Memory* retainDeferredMemory(const Memory* _memory, bool _texture);
+#endif
+
+	bool Context::runResourceCommands(CommandBuffer& _cmdbuf, bool _post)
+	{
+#if BX_PLATFORM_LINUX
+		if (NULL != m_renderCtx)
+		{
+			_cmdbuf.reset();
+			m_closeRenderer |= m_render->m_shutdownRenderer;
+			const uint32_t frame = m_render->m_frameNum;
+			uint32_t fault = gl::prepareEglResourceCommands(frame, _post ? "resource-post" : "resource-pre");
+			if (m_closeRenderer && 0 != fault)
+			{
+				gl::abandonEglResourceContext();
+			}
+			if (m_renderCtx->isDeviceRemoved() )
+			{
+				retireRemovedRenderer();
+				fault = 0;
+			}
+
+			while (0 == fault && !m_deferredResources.empty() )
+			{
+				const DeferredResourceCommands& commands = m_deferredResources.front();
+				CommandBuffer* pending = commands.buffer;
+				rendererExecCommands(*pending, pending->m_pos, commands.fault);
+				fault = gl::eglResourceContextFault();
+				if (pending->m_pos == pending->m_size)
+				{
+					bx::deleteObject(g_allocator, pending);
+					m_deferredResources.erase(m_deferredResources.begin() );
+				}
+			}
+			if (0 == fault)
+			{
+				rendererExecCommands(_cmdbuf);
+				fault = gl::eglResourceContextFault();
+			}
+			if (0 == fault)
+			{
+				return true;
+			}
+
+			if (_post)
+			{
+				for (const Frame::ReadbackCommand& readback : m_render->m_readbackCommands)
+				{
+					if (readback.offset >= _cmdbuf.m_pos)
+					{
+						bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=discard-readback frame=%u\n", fault, frame);
+						notifyReadbackFailure(readback.destination, fault, frame);
+					}
+				}
+			}
+			if (_cmdbuf.m_pos + 1 < _cmdbuf.m_size)
+			{
+				// Preserve original offsets for the encoder's alignment and texture update batch.
+				CommandBuffer* pending = BX_NEW(g_allocator, CommandBuffer);
+				pending->resize(_cmdbuf.m_size);
+				pending->m_pos = _cmdbuf.m_pos;
+				pending->m_size = _cmdbuf.m_size;
+				bx::memCopy(pending->m_buffer, _cmdbuf.m_buffer, _cmdbuf.m_size);
+				for (const CommandBuffer::MemoryPayload& payload : _cmdbuf.m_memoryPayloads)
+				{
+					if (payload.offset >= pending->m_pos)
+					{
+						uint8_t* location = pending->m_buffer + payload.offset;
+						const Memory* memory;
+						bx::memCopy(&memory, location, sizeof(memory));
+						memory = retainDeferredMemory(memory, payload.texture);
+						bx::memCopy(location, &memory, sizeof(memory));
+					}
+				}
+				m_deferredResources.push_back({pending, fault});
+			}
+			return false;
+		}
+#else
+		BX_UNUSED(_post);
+#endif
+		rendererExecCommands(_cmdbuf);
+		return true;
+	}
+
 #if BX_PLATFORM_OSX || BX_PLATFORM_IOS || BX_PLATFORM_VISIONOS
 	struct NSAutoreleasePoolScope
 	{
@@ -3034,13 +3136,15 @@ namespace bgfx
 
 		if (apiSemWait(_msecs) )
 		{
+			bool ready;
 			{
 				BGFX_PROFILER_SCOPE("bgfx/Exec commands pre", kColorResource);
-				rendererExecCommands(m_render->m_cmdPre);
+				ready = runResourceCommands(m_render->m_cmdPre, false);
 			}
 
 			if (m_rendererInitialized)
 			{
+				if (ready)
 				{
 					BGFX_PROFILER_SCOPE("bgfx/Render submit", kColorSubmit);
 					m_renderCtx->submit(m_render, m_clearQuad, m_mipGen, m_textVideoMemBlitter);
@@ -3061,6 +3165,17 @@ namespace bgfx
 					for (uint8_t ii = 0, num = m_render->m_numScreenShots; ii < num; ++ii)
 					{
 						const ScreenShot& screenShot = m_render->m_screenShot[ii];
+#if BX_PLATFORM_LINUX
+						if (!ready)
+						{
+							const uint32_t fault = gl::eglResourceContextFault();
+							bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-screenshot frame=%u window=%u\n"
+								, fault, m_render->m_frameNum, screenShot.handle.idx);
+							notifyOpenGLFault({ OpenGLFaultAction::FailScreenshot, fault, m_render->m_frameNum, kInvalidHandle
+								, screenShot.handle.idx, 0, 0, screenShot.filePath.getCPtr(), NULL });
+							continue;
+						}
+#endif
 						m_renderCtx->requestScreenShot(screenShot.handle, screenShot.filePath.getCPtr() );
 						if (RendererType::Vulkan == g_caps.rendererType
 #if BX_PLATFORM_LINUX
@@ -3077,7 +3192,7 @@ namespace bgfx
 
 			{
 				BGFX_PROFILER_SCOPE("bgfx/Exec commands post", kColorResource);
-				rendererExecCommands(m_render->m_cmdPost);
+				runResourceCommands(m_render->m_cmdPost, true);
 			}
 
 			renderSemPost();
@@ -3469,9 +3584,9 @@ namespace bgfx
 		}
 	}
 
-	void Context::rendererExecCommands(CommandBuffer& _cmdbuf)
+	void Context::rendererExecCommands(CommandBuffer& _cmdbuf, uint32_t _offset, uint32_t _deferredFault)
 	{
-		_cmdbuf.reset();
+		_cmdbuf.m_pos = _offset;
 
 		bool end = false;
 
@@ -3519,6 +3634,20 @@ namespace bgfx
 
 		do
 		{
+#if BX_PLATFORM_LINUX
+			if (0 != gl::eglResourceContextFault() )
+			{
+				if (m_closeRenderer)
+				{
+					gl::abandonEglResourceContext();
+				}
+				if (!m_renderCtx->isDeviceRemoved() )
+				{
+					return;
+				}
+				retireRemovedRenderer();
+			}
+#endif
 			if (m_rendererInitialized && RendererType::Vulkan == g_caps.rendererType)
 			{
 				retireRemovedRenderer();
@@ -3916,7 +4045,10 @@ namespace bgfx
 					uint8_t mip;
 					_cmdbuf.read(mip);
 
-					m_renderCtx->readTexture(handle, data, layer, mip);
+					if (0 == _deferredFault)
+					{
+						m_renderCtx->readTexture(handle, data, layer, mip);
+					}
 				}
 				break;
 
@@ -3968,6 +4100,7 @@ namespace bgfx
 			case CommandBuffer::CreateFrameBuffer:
 				{
 					BGFX_PROFILER_SCOPE("CreateFrameBuffer", kColorResource);
+					flushTextureUpdateBatch(_cmdbuf);
 
 					FrameBufferHandle handle;
 					_cmdbuf.read(handle);
@@ -3992,7 +4125,14 @@ namespace bgfx
 						TextureFormat::Enum depthFormat;
 						_cmdbuf.read(depthFormat);
 
-						m_renderCtx->createFrameBuffer(handle, nwh, width, height, format, depthFormat);
+						uint32_t& generation = m_renderWindowFrameBufferGeneration[handle.idx];
+						_cmdbuf.read(generation);
+#if BX_PLATFORM_LINUX
+						if (!gl::createEglWindowFrameBuffer(handle, nwh, width, height, generation, _deferredFault))
+#endif
+						{
+							m_renderCtx->createFrameBuffer(handle, nwh, width, height, format, depthFormat);
+						}
 					}
 					else
 					{
@@ -4007,13 +4147,32 @@ namespace bgfx
 				}
 				break;
 
+			case CommandBuffer::ResizeWindowFrameBuffer:
+				{
+					FrameBufferHandle handle;
+					uint32_t generation;
+					uint16_t width;
+					uint16_t height;
+					_cmdbuf.read(handle);
+					_cmdbuf.read(generation);
+					_cmdbuf.read(width);
+					_cmdbuf.read(height);
+					if (generation == m_renderWindowFrameBufferGeneration[handle.idx])
+					{
+						m_renderCtx->resizeWindowFrameBuffer(handle, width, height);
+					}
+				}
+				break;
+
 			case CommandBuffer::DestroyFrameBuffer:
 				{
 					BGFX_PROFILER_SCOPE("DestroyFrameBuffer", kColorResource);
+					flushTextureUpdateBatch(_cmdbuf);
 
 					FrameBufferHandle handle;
 					_cmdbuf.read(handle);
 
+					m_renderWindowFrameBufferGeneration[handle.idx] = 0;
 					m_renderCtx->destroyFrameBuffer(handle);
 				}
 				break;
@@ -4898,6 +5057,46 @@ namespace bgfx
 	{
 		return _mem->data != (uint8_t*)_mem + sizeof(Memory);
 	}
+
+#if BX_PLATFORM_LINUX
+	static bool isShortLivedMemory(const Memory* _memory)
+	{
+		return NULL != _memory && isMemoryRef(_memory)
+			&& NULL == reinterpret_cast<const MemoryRef*>(_memory)->releaseFn;
+	}
+
+	static const Memory* retainDeferredMemory(const Memory* _memory, bool _texture)
+	{
+		TextureCreate texture{};
+		const uint32_t headerSize = sizeof(uint32_t);
+		if (_texture && _memory->size >= headerSize + sizeof(texture))
+		{
+			uint32_t magic;
+			bx::memCopy(&magic, _memory->data, headerSize);
+			if (kChunkMagicTex == magic)
+			{
+				bx::memCopy(&texture, _memory->data + headerSize, sizeof(texture));
+			}
+		}
+		const bool copyPixels = isShortLivedMemory(texture.m_mem);
+		if (!copyPixels && !isShortLivedMemory(_memory))
+		{
+			return _memory;
+		}
+
+		// makeRef without a callback only promises two frame calls of lifetime.
+		const Memory* retained = copy(_memory->data, _memory->size);
+		if (copyPixels)
+		{
+			const Memory* pixels = copy(texture.m_mem->data, texture.m_mem->size);
+			release(texture.m_mem);
+			texture.m_mem = pixels;
+			bx::memCopy(retained->data + headerSize, &texture, sizeof(texture));
+		}
+		release(_memory);
+		return retained;
+	}
+#endif
 
 	void release(const Memory* _mem)
 	{
@@ -6168,6 +6367,16 @@ namespace bgfx
 			, _format
 			, _depthFormat
 			);
+	}
+
+	bool resizeWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint16_t _width, uint16_t _height)
+	{
+		return NULL != s_ctx && s_ctx->resizeWindowFrameBuffer(_handle, _nwh, _width, _height);
+	}
+
+	uint32_t getWindowFrameBufferGeneration(FrameBufferHandle _handle, void* _nwh)
+	{
+		return NULL != s_ctx ? s_ctx->getWindowFrameBufferGeneration(_handle, _nwh) : 0;
 	}
 
 	void setName(FrameBufferHandle _handle, const char* _name, int32_t _len)

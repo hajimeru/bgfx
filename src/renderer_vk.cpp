@@ -2300,13 +2300,6 @@ VK_IMPORT_DEVICE
 			errorState = ErrorState::SwapChainCreated;
 
 			{
-				m_descriptorPoolIdx = 0;
-				for (uint32_t ii = 0; ii < m_maxFrameLatency; ++ii)
-				{
-					m_descriptorPool[ii][0] = createDescriptorPool();
-					m_numDescriptorPools[ii] = 1;
-				}
-
 				VkPipelineCacheCreateInfo pcci;
 				pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
 				pcci.pNext = NULL;
@@ -2792,6 +2785,17 @@ VK_IMPORT_DEVICE
 			}
 		}
 
+		void resizeWindowFrameBuffer(FrameBufferHandle _handle, uint16_t _width, uint16_t _height) override
+		{
+			FrameBufferVK& fb = m_frameBuffers[_handle.idx];
+			if (NULL != fb.m_nwh)
+			{
+				// Acquisition consumes only the latest dimensions from the pre-frame commands.
+				fb.m_requestedWidth = _width;
+				fb.m_requestedHeight = _height;
+			}
+		}
+
 		void destroyFrameBuffer(FrameBufferHandle _handle) override
 		{
 			FrameBufferVK& frameBuffer = m_frameBuffers[_handle.idx];
@@ -2937,7 +2941,10 @@ VK_IMPORT_DEVICE
 			switch (_handle.type)
 			{
 			case Handle::IndexBuffer:
-				setDebugObjectName(m_device, m_indexBuffers[_handle.idx].m_buffer, "%.*s", _len, _name);
+				if (VK_NULL_HANDLE != m_indexBuffers[_handle.idx].m_buffer)
+				{
+					setDebugObjectName(m_device, m_indexBuffers[_handle.idx].m_buffer, "%.*s", _len, _name);
+				}
 				break;
 
 			case Handle::Shader:
@@ -2954,7 +2961,10 @@ VK_IMPORT_DEVICE
 				break;
 
 			case Handle::VertexBuffer:
-				setDebugObjectName(m_device, m_vertexBuffers[_handle.idx].m_buffer, "%.*s", _len, _name);
+				if (VK_NULL_HANDLE != m_vertexBuffers[_handle.idx].m_buffer)
+				{
+					setDebugObjectName(m_device, m_vertexBuffers[_handle.idx].m_buffer, "%.*s", _len, _name);
+				}
 				break;
 
 			default:
@@ -2985,12 +2995,61 @@ VK_IMPORT_DEVICE
 
 		void submit(Frame* _render, const ClearQuad& _clearQuad, const MipGen& _mipGen, TextVideoMemBlitter& _textVideoMemBlitter) override;
 
+		bool areStorageBuffersUsable(const RenderBind& _renderBind) const
+		{
+			for (const Binding& binding : _renderBind.m_bind)
+			{
+				if (kInvalidHandle == binding.m_idx)
+				{
+					continue;
+				}
+				if (Binding::VertexBuffer == binding.m_type && !m_vertexBuffers[binding.m_idx].isUsable() )
+				{
+					return false;
+				}
+				if (Binding::IndexBuffer == binding.m_type && !m_indexBuffers[binding.m_idx].isUsable() )
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		bool areDrawBuffersUsable(const RenderDraw& _draw) const
+		{
+			if (UINT32_MAX != _draw.m_streamMask)
+			{
+				for (BitMaskToIndexIteratorT it(_draw.m_streamMask); !it.isDone(); it.next() )
+				{
+					if (!m_vertexBuffers[_draw.m_stream[it.idx].m_handle.idx].isUsable() )
+					{
+						return false;
+					}
+				}
+			}
+			return (!isValid(_draw.m_indexBuffer) || m_indexBuffers[_draw.m_indexBuffer.idx].isUsable() )
+				&& (!isValid(_draw.m_instanceDataBuffer) || m_vertexBuffers[_draw.m_instanceDataBuffer.idx].isUsable() )
+				&& (!isValid(_draw.m_indirectBuffer) || m_vertexBuffers[_draw.m_indirectBuffer.idx].isUsable() )
+				&& (!isValid(_draw.m_numIndirectBuffer) || m_indexBuffers[_draw.m_numIndirectBuffer.idx].isUsable() );
+		}
+
 		void dbgTextRenderBegin(TextVideoMemBlitter& _blitter) override
 		{
+			m_dbgTextDescriptorsReady = false;
+			const VertexBufferVK& vb = m_vertexBuffers[_blitter.m_vb->handle.idx];
+			const BufferVK& ib = m_indexBuffers[_blitter.m_ib->handle.idx];
+			if (VK_NULL_HANDLE == vb.m_buffer || VK_NULL_HANDLE == ib.m_buffer)
+			{
+				return;
+			}
 			const uint32_t width  = m_backBuffer.m_width;
 			const uint32_t height = m_backBuffer.m_height;
 
 			setFrameBuffer(BGFX_INVALID_HANDLE);
+			if (isDeviceRemoved() || !m_backBuffer.isRenderable() )
+			{
+				return;
+			}
 
 			VkViewport vp;
 			vp.x        = 0.0f;
@@ -3054,7 +3113,12 @@ VK_IMPORT_DEVICE
 			bind.m_bind[0].m_idx = _blitter.m_texture.idx;
 			bind.m_bind[0].m_samplerFlags = (uint32_t)(texture.m_flags & BGFX_SAMPLER_BITS_MASK);
 
-			const VkDescriptorSet descriptorSet = getDescriptorSet(program, bind, sbo.buffer, NULL);
+			VkDescriptorSet descriptorSet;
+			if (VK_SUCCESS != getDescriptorSet(program, bind, sbo.buffer, NULL, descriptorSet) )
+			{
+				return;
+			}
+			m_dbgTextDescriptorsReady = true;
 
 			vkCmdBindDescriptorSets(
 				  m_commandBuffer
@@ -3067,11 +3131,9 @@ VK_IMPORT_DEVICE
 				, sbo.offsets
 				);
 
-			const VertexBufferVK& vb  = m_vertexBuffers[_blitter.m_vb->handle.idx];
 			const VkDeviceSize offset = 0;
 			vkCmdBindVertexBuffers(m_commandBuffer, 0, 1, &vb.m_buffer, &offset);
 
-			const BufferVK& ib = m_indexBuffers[_blitter.m_ib->handle.idx];
 			vkCmdBindIndexBuffer(
 				  m_commandBuffer
 				, ib.m_buffer
@@ -3085,10 +3147,14 @@ VK_IMPORT_DEVICE
 			const uint32_t numVertices = _numIndices*4/6;
 
 			if (0 < numVertices
-			&&  m_backBuffer.isRenderable() )
+			&&  m_dbgTextDescriptorsReady
+			&&  !isDeviceRemoved() )
 			{
-				m_indexBuffers[_blitter.m_ib->handle.idx].update(m_commandBuffer, 0, _numIndices*2, _blitter.m_ib->data, true);
-				m_vertexBuffers[_blitter.m_vb->handle.idx].update(m_commandBuffer, 0, numVertices*_blitter.m_layout.m_stride, _blitter.m_vb->data, true);
+				if (VK_SUCCESS != m_indexBuffers[_blitter.m_ib->handle.idx].update(m_commandBuffer, 0, _numIndices*2, _blitter.m_ib->data, true)
+				||  VK_SUCCESS != m_vertexBuffers[_blitter.m_vb->handle.idx].update(m_commandBuffer, 0, numVertices*_blitter.m_layout.m_stride, _blitter.m_vb->data, true) )
+				{
+					return;
+				}
 
 				VkRenderPassBeginInfo rpbi;
 				rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -3261,8 +3327,8 @@ VK_IMPORT_DEVICE
 
 					FrameBufferVK& fb = m_frameBuffers[m_windows[ii].idx];
 					Resolution fbResolution = m_resolution;
-					fbResolution.width  = fb.m_width;
-					fbResolution.height = fb.m_height;
+					fbResolution.width  = fb.m_requestedWidth;
+					fbResolution.height = fb.m_requestedHeight;
 					fb.update(m_commandBuffer, fbResolution);
 					if (isDeviceRemoved() )
 					{
@@ -4287,7 +4353,22 @@ VK_IMPORT_DEVICE
 			return pipeline;
 		}
 
-		VkDescriptorPool createDescriptorPool()
+		VkResult reportDescriptorFailure(const char* _call, VkResult _result)
+		{
+			if (VK_ERROR_DEVICE_LOST == _result)
+			{
+				m_cmd.fail(_call, _result);
+			}
+			else if (m_descriptorError != _result || m_descriptorErrorCall != _call)
+			{
+				BX_TRACE("Vulkan %s failed: %d: %s.", _call, _result, getName(_result) );
+				m_descriptorError = _result;
+				m_descriptorErrorCall = _call;
+			}
+			return _result;
+		}
+
+		VkResult createDescriptorPool(VkDescriptorPool& _pool)
 		{
 			const VkDescriptorPoolSize dps[] =
 			{
@@ -4306,52 +4387,100 @@ VK_IMPORT_DEVICE
 			dpci.poolSizeCount = BX_COUNTOF(dps);
 			dpci.pPoolSizes    = dps;
 
-			VkDescriptorPool pool = VK_NULL_HANDLE;
-			VK_CHECK(vkCreateDescriptorPool(m_device, &dpci, m_allocatorCb, &pool) );
-			return pool;
+			const VkResult result = vkCreateDescriptorPool(m_device, &dpci, m_allocatorCb, &_pool);
+			return VK_SUCCESS == result ? result : reportDescriptorFailure("vkCreateDescriptorPool", result);
 		}
 
-		VkDescriptorSet allocDescriptorSet(const VkDescriptorSetLayout& _layout)
+		void prepareDescriptorPools()
 		{
-			const uint32_t frame = m_cmd.m_currentFrameInFlight;
+			if (m_descriptorSubmission == m_cmd.m_submitted || isDeviceRemoved() )
+			{
+				return;
+			}
+			m_descriptorSubmission = m_cmd.m_submitted;
+			m_descriptorPoolIdx = 0;
+			m_descriptorError = VK_SUCCESS;
+			m_descriptorErrorCall = NULL;
+			m_lastDescriptorSet = VK_NULL_HANDLE;
+			m_descriptorSetMap.clear();
+
+			// The command queue has waited for this slot before beginning the current recording.
+			const uint32_t slot = m_cmd.m_currentFrameInFlight;
+			for (uint32_t ii = 0; ii < m_numDescriptorPools[slot]; )
+			{
+				VkDescriptorPool& pool = m_descriptorPool[slot][ii];
+				const VkResult result = vkResetDescriptorPool(m_device, pool, 0);
+				if (VK_SUCCESS == result)
+				{
+					++ii;
+					continue;
+				}
+				reportDescriptorFailure("vkResetDescriptorPool", result);
+				if (VK_ERROR_DEVICE_LOST == result)
+				{
+					return;
+				}
+				vkDestroy(pool);
+				pool = m_descriptorPool[slot][--m_numDescriptorPools[slot]];
+			}
+		}
+
+		VkResult allocDescriptorSet(const VkDescriptorSetLayout& _layout, VkDescriptorSet& _set)
+		{
+			prepareDescriptorPools();
+			if (isDeviceRemoved() )
+			{
+				return m_cmd.m_result;
+			}
 
 			VkDescriptorSetAllocateInfo dsai;
 			dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 			dsai.pNext              = NULL;
-			dsai.descriptorPool     = m_descriptorPool[frame][m_descriptorPoolIdx];
 			dsai.descriptorSetCount = 1;
 			dsai.pSetLayouts        = &_layout;
 
-			VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-			const VkResult result = vkAllocateDescriptorSets(m_device, &dsai, &descriptorSet);
-
-			if (VK_SUCCESS != result
-			&&  uint32_t(m_descriptorPoolIdx + 1) < kMaxDescriptorPoolChunks)
+			const uint32_t slot = m_cmd.m_currentFrameInFlight;
+			uint32_t poolIdx = m_descriptorPoolIdx;
+			for (uint32_t attempt = 0; ; ++attempt)
 			{
-				++m_descriptorPoolIdx;
-
-				if (m_descriptorPoolIdx >= m_numDescriptorPools[frame])
+				if (poolIdx == m_numDescriptorPools[slot])
 				{
-					m_descriptorPool[frame][m_descriptorPoolIdx] = createDescriptorPool();
-					m_numDescriptorPools[frame] = uint16_t(m_descriptorPoolIdx + 1);
+					VkDescriptorPool pool = VK_NULL_HANDLE;
+					const VkResult result = createDescriptorPool(pool);
+					if (VK_SUCCESS != result)
+					{
+						return result;
+					}
+					m_descriptorPool[slot][poolIdx] = pool;
+					++m_numDescriptorPools[slot];
 				}
 
-				dsai.descriptorPool = m_descriptorPool[frame][m_descriptorPoolIdx];
-				VK_CHECK(vkAllocateDescriptorSets(m_device, &dsai, &descriptorSet) );
+				m_descriptorPoolIdx = uint16_t(poolIdx);
+				dsai.descriptorPool = m_descriptorPool[slot][poolIdx];
+				const VkResult result = vkAllocateDescriptorSets(m_device, &dsai, &_set);
+				if (VK_SUCCESS == result)
+				{
+					return result;
+				}
+
+				if (0 != attempt
+				||  poolIdx + 1 >= kMaxDescriptorPoolChunks
+				|| (VK_ERROR_OUT_OF_POOL_MEMORY != result && VK_ERROR_FRAGMENTED_POOL != result) )
+				{
+					return reportDescriptorFailure("vkAllocateDescriptorSets", result);
+				}
+				++poolIdx;
 			}
-
-			BX_ASSERT(VK_SUCCESS == result
-				, "vkAllocateDescriptorSets: VK error %d: %s"
-				, result
-				, getName(result)
-				);
-
-			return descriptorSet;
 		}
 
-		VkDescriptorSet getDescriptorSet(const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4])
+		VkResult getDescriptorSet(const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4], VkDescriptorSet& _descriptorSet)
 		{
-			VkDescriptorSet descriptorSet = allocDescriptorSet(_program.m_descriptorSetLayout);
+			VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+			const VkResult result = allocDescriptorSet(_program.m_descriptorSetLayout, descriptorSet);
+			if (VK_SUCCESS != result)
+			{
+				return result;
+			}
 
 			VkDescriptorImageInfo  imageInfo[BGFX_CONFIG_MAX_TEXTURE_SAMPLERS];
 			VkDescriptorBufferInfo bufferInfo[BGFX_CONFIG_MAX_TEXTURE_SAMPLERS];
@@ -4564,10 +4693,42 @@ VK_IMPORT_DEVICE
 
 			vkUpdateDescriptorSets(m_device, wdsCount, wds, 0, NULL);
 
-			VkDescriptorSet temp = descriptorSet;
-			release(temp);
+			// The descriptor set belongs to the recording's pool until the slot fence has signaled.
+			_descriptorSet = descriptorSet;
+			return VK_SUCCESS;
+		}
 
-			return descriptorSet;
+		VkResult getCachedDescriptorSet(uint32_t _hash, const ProgramVK& _program, const RenderBind& _renderBind
+			, VkBuffer _uniformBuffer, const float _palette[][4], uint32_t& _count, VkDescriptorSet& _set)
+		{
+			prepareDescriptorPools();
+			if (isDeviceRemoved() )
+			{
+				return m_cmd.m_result;
+			}
+			if (VK_NULL_HANDLE != m_lastDescriptorSet && m_lastDescriptorHash == _hash)
+			{
+				_set = m_lastDescriptorSet;
+				return VK_SUCCESS;
+			}
+			const auto found = m_descriptorSetMap.find(_hash);
+			if (found != m_descriptorSetMap.end() )
+			{
+				_set = found->second;
+				m_lastDescriptorSet = _set;
+				m_lastDescriptorHash = _hash;
+				return VK_SUCCESS;
+			}
+
+			const VkResult result = getDescriptorSet(_program, _renderBind, _uniformBuffer, _palette, _set);
+			if (VK_SUCCESS == result)
+			{
+				m_descriptorSetMap.insert(stl::make_pair(_hash, _set) );
+				m_lastDescriptorSet = _set;
+				m_lastDescriptorHash = _hash;
+				++_count;
+			}
+			return result;
 		}
 
 		bool isSwapChainReadable(const SwapChainVK& _swapChain)
@@ -5021,9 +5182,15 @@ VK_IMPORT_DEVICE
 
 		StagingBufferVK allocFromScratchStagingBuffer(uint32_t _size, uint32_t _align, const void* _data = NULL)
 		{
+			StagingBufferVK result{};
+			VK_CHECK(allocFromScratchStagingBuffer(_size, _align, _data, result) );
+			return result;
+		}
+
+		VkResult allocFromScratchStagingBuffer(uint32_t _size, uint32_t _align, const void* _data, StagingBufferVK& result)
+		{
 			BGFX_PROFILER_SCOPE("RendererContextVK::allocFromScratchStagingBuffer", kColorResource);
 
-			StagingBufferVK result;
 			StagingScratchBufferVK& scratch = m_scratchStagingBuffer[m_cmd.m_currentFrameInFlight];
 
 			if (_size <= BGFX_CONFIG_MAX_STAGING_SCRATCH_BUFFER_SIZE)
@@ -5046,19 +5213,17 @@ VK_IMPORT_DEVICE
 						bx::memCopy(result.m_data, _data, _size);
 					}
 
-					return result;
+					return VK_SUCCESS;
 				}
 			}
 
 			// Not enough space or too big, we will create a new staging buffer on the spot.
-			VK_CHECK(createStagingBuffer(_size, &result.m_buffer, &result.m_deviceMem, _data) );
-
 			result.m_isFromScratch = false;
 			result.m_offset        = 0;
 			result.m_size          = _size;
 			result.m_data          = NULL;
 
-			return result;
+			return createStagingBuffer(_size, &result.m_buffer, &result.m_deviceMem, _data);
 		}
 
 		VkResult createReadbackBuffer(uint32_t _size, ::VkBuffer* _buffer, DeviceMemoryAllocationVK* _memory)
@@ -5116,8 +5281,14 @@ VK_IMPORT_DEVICE
 		static constexpr uint32_t kDescriptorPoolChunkSize = BGFX_CONFIG_RENDERER_VULKAN_DESCRIPTOR_SETS_PER_POOL;
 		static constexpr uint32_t kMaxDescriptorPoolChunks = 64;
 		VkDescriptorPool m_descriptorPool[BGFX_CONFIG_MAX_FRAME_LATENCY][kMaxDescriptorPoolChunks];
-		uint16_t m_numDescriptorPools[BGFX_CONFIG_MAX_FRAME_LATENCY];
-		uint16_t m_descriptorPoolIdx;
+		uint16_t m_numDescriptorPools[BGFX_CONFIG_MAX_FRAME_LATENCY] = {};
+		uint16_t m_descriptorPoolIdx = 0;
+		uint64_t m_descriptorSubmission = UINT64_MAX;
+		VkResult m_descriptorError = VK_SUCCESS;
+		const char* m_descriptorErrorCall = NULL;
+		VkDescriptorSet m_lastDescriptorSet = VK_NULL_HANDLE;
+		uint32_t m_lastDescriptorHash = 0;
+		bool m_dbgTextDescriptorsReady = false;
 
 		typedef stl::unordered_map<uint32_t, VkDescriptorSet> DescriptorSetMap;
 		DescriptorSetMap m_descriptorSetMap;
@@ -5606,16 +5777,23 @@ VK_DESTROY
 		return s_renderVK->m_cmd.m_currentFrameInFlight;
 	}
 
-	void BufferVK::create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, uint16_t _flags, bool _vertex, uint32_t _stride)
+	static VkResult reportBufferFailure(const char* _operation, VkResult _result)
 	{
-		BX_UNUSED(_stride);
+		if (VK_ERROR_DEVICE_LOST == _result)
+		{
+			s_renderVK->m_cmd.fail(_operation, _result);
+		}
+		else
+		{
+			BX_TRACE("Vulkan buffer %s failed: %d: %s.", _operation, _result, getName(_result) );
+		}
+		return _result;
+	}
 
-		m_size    = _size;
-		m_flags   = _flags;
-		m_dynamic = NULL == _data;
-
-		const bool storage  = m_flags & BGFX_BUFFER_COMPUTE_READ_WRITE;
-		const bool indirect = m_flags & BGFX_BUFFER_DRAW_INDIRECT;
+	VkResult BufferVK::create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, uint16_t _flags, bool _vertex)
+	{
+		const bool storage = _flags & BGFX_BUFFER_COMPUTE_READ_WRITE;
+		const bool indirect = _flags & BGFX_BUFFER_DRAW_INDIRECT;
 
 		VkBufferCreateInfo bci;
 		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -5634,27 +5812,81 @@ VK_DESTROY
 
 		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
 		const VkDevice device = s_renderVK->m_device;
-		VK_CHECK(vkCreateBuffer(device, &bci, allocatorCb, &m_buffer) );
+		BufferVK pending;
+		VkResult result = vkCreateBuffer(device, &bci, allocatorCb, &pending.m_buffer);
+		if (VK_SUCCESS != result)
+		{
+			return reportBufferFailure("vkCreateBuffer", result);
+		}
 
 		VkMemoryRequirements mr;
-		vkGetBufferMemoryRequirements(device, m_buffer, &mr);
-
-		VK_CHECK(s_renderVK->allocateMemory(&mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m_deviceMem, false) );
-
-		VK_CHECK(vkBindBufferMemory(device, m_buffer, m_deviceMem.mem, m_deviceMem.offset) );
-
-		if (!m_dynamic)
+		vkGetBufferMemoryRequirements(device, pending.m_buffer, &mr);
+		result = s_renderVK->allocateMemory(&mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pending.m_deviceMem, false);
+		if (VK_SUCCESS != result)
 		{
-			update(_commandBuffer, 0, _size, _data);
+			vkDestroy(pending.m_buffer);
+			return reportBufferFailure("vkAllocateMemory", result);
 		}
+
+		result = vkBindBufferMemory(device, pending.m_buffer, pending.m_deviceMem.mem, pending.m_deviceMem.offset);
+		if (VK_SUCCESS != result)
+		{
+			vkDestroy(pending.m_buffer);
+			s_renderVK->m_memoryLru.recycle(pending.m_deviceMem);
+			return reportBufferFailure("vkBindBufferMemory", result);
+		}
+
+		pending.m_size = _size;
+		pending.m_flags = _flags;
+		pending.m_dedicated = NULL != _data || storage;
+		if (NULL != _data)
+		{
+			result = pending.update(_commandBuffer, 0, _size, _data);
+			if (VK_SUCCESS != result)
+			{
+				vkDestroy(pending.m_buffer);
+				s_renderVK->m_memoryLru.recycle(pending.m_deviceMem);
+				return result;
+			}
+		}
+
+		*this = pending;
+		return VK_SUCCESS;
 	}
 
-	void BufferVK::update(VkCommandBuffer _commandBuffer, uint32_t _offset, uint32_t _size, void* _data, bool _discard)
+	VkResult BufferVK::update(VkCommandBuffer _commandBuffer, uint32_t _offset, uint32_t _size, void* _data, bool _discard)
 	{
 		BGFX_PROFILER_SCOPE("BufferVK::update", kColorFrame);
 		BX_UNUSED(_discard);
 
-		StagingBufferVK stagingBuffer = s_renderVK->allocFromScratchStagingBuffer(_size, 16, _data);
+		if (VK_NULL_HANDLE == m_buffer)
+		{
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
+		if (0 == _size)
+		{
+			return VK_SUCCESS;
+		}
+
+		StagingBufferVK stagingBuffer{};
+		const uint32_t end = _offset + _size;
+		const VkResult result = s_renderVK->allocFromScratchStagingBuffer(_size, 16, _data, stagingBuffer);
+		if (VK_SUCCESS != result)
+		{
+			// A rejected staging upload cannot modify the destination. Reuse bytes only when their range was initialized.
+			if (!m_dedicated || _offset < m_initializedBegin || end > m_initializedEnd)
+			{
+				m_failedBegin = 0 == m_failedEnd ? _offset : bx::min(m_failedBegin, _offset);
+				m_failedEnd = bx::max(m_failedEnd, end);
+				if (!m_dedicated)
+				{
+					// A native pool can be reused by a different logical dynamic buffer.
+					m_initializedBegin = 0;
+					m_initializedEnd = 0;
+				}
+			}
+			return reportBufferFailure("staging upload", result);
+		}
 
 		VkBufferCopy region;
 		region.srcOffset = stagingBuffer.m_offset;
@@ -5673,6 +5905,23 @@ VK_DESTROY
 			s_renderVK->release(stagingBuffer.m_buffer);
 			s_renderVK->recycleMemory(stagingBuffer.m_deviceMem);
 		}
+		// Track one contiguous initialized range. Disjoint writes conservatively replace that evidence.
+		if (0 != m_initializedEnd && _offset <= m_initializedEnd && m_initializedBegin <= end)
+		{
+			m_initializedBegin = bx::min(m_initializedBegin, _offset);
+			m_initializedEnd = bx::max(m_initializedEnd, end);
+		}
+		else
+		{
+			m_initializedBegin = _offset;
+			m_initializedEnd = end;
+		}
+		if (m_initializedBegin <= m_failedBegin && m_failedEnd <= m_initializedEnd)
+		{
+			m_failedBegin = 0;
+			m_failedEnd = 0;
+		}
+		return VK_SUCCESS;
 	}
 
 	void BufferVK::destroy()
@@ -5681,15 +5930,15 @@ VK_DESTROY
 		{
 			s_renderVK->release(m_buffer);
 			s_renderVK->recycleMemory(m_deviceMem);
-
-			m_dynamic = false;
 		}
+		*this = BufferVK();
 	}
 
-	void VertexBufferVK::create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, VertexLayoutHandle _layoutHandle, uint16_t _flags)
+	VkResult VertexBufferVK::create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, VertexLayoutHandle _layoutHandle, uint16_t _flags)
 	{
-		BufferVK::create(_commandBuffer, _size, _data, _flags, true);
-		m_layoutHandle = _layoutHandle;
+		const VkResult result = BufferVK::create(_commandBuffer, _size, _data, _flags, true);
+		m_layoutHandle.idx = VK_SUCCESS == result ? _layoutHandle.idx : kInvalidHandle;
+		return result;
 	}
 
 	void ShaderVK::create(const Memory* _mem)
@@ -7927,8 +8176,6 @@ VK_DESTROY
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::update", kColorFrame);
 
-		const VkPhysicalDevice physicalDevice = s_renderVK->m_physicalDevice;
-
 		const uint64_t recreateSurfaceMask     = BGFX_RESET_HIDPI;
 		const uint64_t recreateSwapchainMask   = 0
 			| BGFX_RESET_SRGB_BACKBUFFER
@@ -7981,6 +8228,21 @@ VK_DESTROY
 			// Coalesce this window's resizes while the presentation engine holds its old generations.
 			return VK_NOT_READY;
 		}
+		if (recreateSwapchain && !recreateSurface)
+		{
+			VkSurfaceCapabilitiesKHR capabilities;
+			VkExtent2D extent;
+			const VkResult result = getSurfaceExtent(capabilities, extent);
+			if (VK_SUCCESS != result)
+			{
+				m_needToRecreateSurface |= VK_ERROR_SURFACE_LOST_KHR == result;
+				if (VK_ERROR_DEVICE_LOST == result)
+				{
+					s_renderVK->m_cmd.fail("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", result);
+				}
+				return result;
+			}
+		}
 		if (VK_NULL_HANDLE != m_swapChain
 		&& (!s_renderVK->m_presentFenceSupported || recreateSurface || m_needPresent) )
 		{
@@ -8028,20 +8290,6 @@ VK_DESTROY
 				}
 				_commandBuffer = s_renderVK->m_commandBuffer;
 				result = createSurface();
-			}
-
-			if (VK_SUCCESS == result)
-			{
-				VkSurfaceCapabilitiesKHR capabilities = {};
-				result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &capabilities);
-				if (VK_SUCCESS == result
-				&& (0 == capabilities.currentExtent.width || 0 == capabilities.currentExtent.height
-				|| 0 == capabilities.maxImageExtent.width || 0 == capabilities.maxImageExtent.height
-				|| capabilities.maxImageExtent.width > g_caps.limits.maxTextureSize
-				|| capabilities.maxImageExtent.height > g_caps.limits.maxTextureSize) )
-				{
-					result = VK_NOT_READY;
-				}
 			}
 
 			if (VK_SUCCESS == result)
@@ -8274,6 +8522,33 @@ VK_DESTROY
 		release(m_surface);
 	}
 
+	VkResult SwapChainVK::getSurfaceExtent(VkSurfaceCapabilitiesKHR& _capabilities, VkExtent2D& _extent) const
+	{
+		const VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_renderVK->m_physicalDevice, m_surface, &_capabilities);
+		if (VK_SUCCESS != result)
+		{
+			return result;
+		}
+		if (UINT32_MAX == _capabilities.currentExtent.width)
+		{
+			if (0 == m_resolution.width || 0 == m_resolution.height
+			||  0 == _capabilities.maxImageExtent.width || 0 == _capabilities.maxImageExtent.height)
+			{
+				return VK_NOT_READY;
+			}
+			_extent.width = bx::clamp(m_resolution.width, _capabilities.minImageExtent.width, _capabilities.maxImageExtent.width);
+			_extent.height = bx::clamp(m_resolution.height, _capabilities.minImageExtent.height, _capabilities.maxImageExtent.height);
+		}
+		else
+		{
+			_extent = _capabilities.currentExtent;
+		}
+		return 0 != _extent.width && 0 != _extent.height
+			&& _extent.width <= g_caps.limits.maxTextureSize && _extent.height <= g_caps.limits.maxTextureSize
+			? VK_SUCCESS
+			: VK_NOT_READY;
+	}
+
 	VkResult SwapChainVK::createSwapChain()
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::createSwapchain", kColorFrame);
@@ -8285,11 +8560,12 @@ VK_DESTROY
 		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
 
 		VkSurfaceCapabilitiesKHR surfaceCapabilities;
-		result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &surfaceCapabilities);
+		VkExtent2D extent;
+		result = getSurfaceExtent(surfaceCapabilities, extent);
 
 		if (VK_SUCCESS != result)
 		{
-			BX_TRACE("Create swapchain error: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed %d: %s.", result, getName(result) );
+			BX_TRACE("Create swapchain unavailable: surface extent query returned %d: %s.", result, getName(result) );
 			return result;
 		}
 
@@ -8328,16 +8604,8 @@ VK_DESTROY
 			: s_textureFormat[m_colorFormat].m_fmt
 			;
 
-		const uint32_t width = bx::clamp<uint32_t>(
-			  m_resolution.width
-			, surfaceCapabilities.minImageExtent.width
-			, surfaceCapabilities.maxImageExtent.width
-			);
-		const uint32_t height = bx::clamp<uint32_t>(
-			  m_resolution.height
-			, surfaceCapabilities.minImageExtent.height
-			, surfaceCapabilities.maxImageExtent.height
-			);
+		const uint32_t width = extent.width;
+		const uint32_t height = extent.height;
 		if (width != m_resolution.width || height != m_resolution.height)
 		{
 			BX_TRACE("Clamped swapchain resolution from %dx%d to %dx%d"
@@ -9243,8 +9511,10 @@ VK_DESTROY
 
 		m_denseIdx = _denseIdx;
 		m_nwh = _nwh;
-		m_width = _width;
-		m_height = _height;
+		m_requestedWidth = _width;
+		m_requestedHeight = _height;
+		m_width = 0;
+		m_height = 0;
 		result = m_swapChain.create(s_renderVK->m_commandBuffer, _nwh, resolution);
 
 		if (VK_SUCCESS != result)
@@ -9450,9 +9720,14 @@ VK_DESTROY
 		// VK_SUBOPTIMAL_KHR after the window moved to another display.
 		if (this != &s_renderVK->m_backBuffer
 		&&  !m_swapChain.m_needPresent
-		&& (m_swapChain.m_needToRecreateSwapchain || m_swapChain.m_needToRecreateSurface) )
+		&& (m_swapChain.m_needToRecreateSwapchain || m_swapChain.m_needToRecreateSurface
+		||  m_requestedWidth != m_swapChain.m_resolution.width
+		||  m_requestedHeight != m_swapChain.m_resolution.height) )
 		{
-			update(_commandBuffer, m_swapChain.m_resolution);
+			Resolution requested = m_swapChain.m_resolution;
+			requested.width = m_requestedWidth;
+			requested.height = m_requestedHeight;
+			update(_commandBuffer, requested);
 
 			// update may kick the queue and rotate the command buffer, refresh the local handle
 			_commandBuffer = s_renderVK->m_commandBuffer;
@@ -10061,6 +10336,11 @@ VK_DESTROY
 
 			TransientIndexBuffer* ib = _render->m_transientIb;
 			m_indexBuffers[ib->handle.idx].update(m_commandBuffer, 0, _render->m_iboffset, ib->data);
+			if (isDeviceRemoved() )
+			{
+				BGFX_VK_PROFILER_END();
+				return;
+			}
 		}
 
 		if (0 < _render->m_vboffset)
@@ -10069,6 +10349,11 @@ VK_DESTROY
 
 			TransientVertexBuffer* vb = _render->m_transientVb;
 			m_vertexBuffers[vb->handle.idx].update(m_commandBuffer, 0, _render->m_vboffset, vb->data);
+			if (isDeviceRemoved() )
+			{
+				BGFX_VK_PROFILER_END();
+				return;
+			}
 		}
 
 		_render->sort();
@@ -10087,8 +10372,7 @@ VK_DESTROY
 		ProgramHandle currentProgram = BGFX_INVALID_HANDLE;
 		bool hasPredefined = false;
 		VkPipeline currentPipeline = VK_NULL_HANDLE;
-		VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
-		uint32_t currentBindHash = 0;
+		ChunkedScratchBufferOffset uniformOffsets = {};
 		uint32_t descriptorSetCount = 0;
 
 		struct PipelineState
@@ -10140,14 +10424,6 @@ VK_DESTROY
 		const uint64_t f5 = BGFX_STATE_BLEND_INV_FACTOR<<8;
 		const uint64_t f6 = BGFX_STATE_BLEND_FACTOR<<12;
 		const uint64_t f7 = BGFX_STATE_BLEND_INV_FACTOR<<12;
-
-		const uint32_t descriptorFrame = m_cmd.m_currentFrameInFlight;
-		for (uint32_t ii = 0; ii < m_numDescriptorPools[descriptorFrame]; ++ii)
-		{
-			vkResetDescriptorPool(m_device, m_descriptorPool[descriptorFrame][ii], 0);
-		}
-		m_descriptorPoolIdx = 0;
-		m_descriptorSetMap.clear();
 
 		ChunkedScratchBufferVK& uniformScratchBuffer = m_uniformScratchBuffer;
 		uniformScratchBuffer.begin();
@@ -10232,7 +10508,6 @@ VK_DESTROY
 					if (wasCompute)
 					{
 						wasCompute = false;
-						currentBindHash = 0;
 					}
 
 					if (beginRenderPass && (false
@@ -10442,10 +10717,18 @@ VK_DESTROY
 
 				if (isCompute)
 				{
+					const RenderCompute& compute = renderItem.compute;
+					if (!areStorageBuffersUsable(renderBind)
+					|| (isValid(compute.m_indirectBuffer) && !m_vertexBuffers[compute.m_indirectBuffer.idx].isUsable() ) )
+					{
+						rendererUpdateUniforms(this, _render->m_uniformBuffer[compute.m_uniformIdx], compute.m_uniformBegin, compute.m_uniformEnd);
+						currentProgram = BGFX_INVALID_HANDLE;
+						continue;
+					}
+
 					if (!wasCompute)
 					{
 						wasCompute = true;
-						currentBindHash = 0;
 
 						BGFX_VK_PROFILER_END();
 						setViewType(view, "C");
@@ -10465,8 +10748,6 @@ VK_DESTROY
 						, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
 						, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
 					);
-
-					const RenderCompute& compute = renderItem.compute;
 
 					const VkPipeline pipeline = getPipeline(key.m_program);
 
@@ -10507,53 +10788,32 @@ VK_DESTROY
 
 					if (VK_NULL_HANDLE != program.m_descriptorSetLayout)
 					{
-						ChunkedScratchBufferOffset sbo;
-
 						const uint32_t vsSize = program.m_vsh->m_size;
-						uint32_t numOffsets = 0;
-
-						if (constantsChanged
-						||  hasPredefined)
+						if (0 < vsSize && (constantsChanged || hasPredefined) )
 						{
-							if (vsSize > 0)
-							{
-								uniformScratchBuffer.write(sbo, m_vsScratch, vsSize);
-								numOffsets = 1;
-							}
+							uniformScratchBuffer.write(uniformOffsets, m_vsScratch, vsSize);
 						}
+						const VkBuffer uniformBuffer = 0 < vsSize ? uniformOffsets.buffer.vk : VK_NULL_HANDLE;
 
 						bx::HashMurmur2A hash;
 						hash.begin();
 						hash.add(program.m_descriptorSetLayout);
 						hash.add(bindIdx);
-						hash.add(sbo.buffer);
+						hash.add(uniformBuffer);
 						hash.add(vsSize);
 						hash.add(0);
 						const uint32_t bindHash = hash.end();
 
-						if (currentBindHash != bindHash)
+						VkDescriptorSet descriptorSet;
+						const VkResult result = getCachedDescriptorSet(bindHash, program, renderBind, uniformBuffer
+							, _render->m_colorPalette, descriptorSetCount, descriptorSet);
+						if (VK_SUCCESS != result)
 						{
-							currentBindHash = bindHash;
-
-							DescriptorSetMap::const_iterator it = m_descriptorSetMap.find(bindHash);
-							if (it == m_descriptorSetMap.end() )
+							if (VK_ERROR_DEVICE_LOST == result)
 							{
-								VkDescriptorSet descriptorSet = getDescriptorSet(
-									  program
-									, renderBind
-									, sbo.buffer
-									, _render->m_colorPalette
-								);
-
-								m_descriptorSetMap.insert(stl::make_pair(bindHash, descriptorSet) );
-								currentDescriptorSet = descriptorSet;
-
-								descriptorSetCount++;
+								return;
 							}
-							else
-							{
-								currentDescriptorSet = it->second;
-							}
+							continue;
 						}
 
 						vkCmdBindDescriptorSets(
@@ -10562,9 +10822,9 @@ VK_DESTROY
 							, program.m_pipelineLayout
 							, 0
 							, 1
-							, &currentDescriptorSet
-							, numOffsets
-							, sbo.offsets
+							, &descriptorSet
+							, 0 < vsSize ? 1 : 0
+							, uniformOffsets.offsets
 							);
 					}
 
@@ -10607,6 +10867,8 @@ VK_DESTROY
 					if (occluded
 					||  !isFrameBufferValid
 					||  0 == draw.m_streamMask
+					||  !areDrawBuffersUsable(draw)
+					||  !areStorageBuffersUsable(renderBind)
 					||  _render->m_frameCache.isZeroArea(viewScissorRect, draw.m_scissor) )
 					{
 						continue;
@@ -10842,53 +11104,34 @@ VK_DESTROY
 
 					if (VK_NULL_HANDLE != program.m_descriptorSetLayout)
 					{
-						ChunkedScratchBufferOffset sbo;
-
 						const uint32_t vsSize = program.m_vsh->m_size;
 						const uint32_t fsSize = NULL != program.m_fsh ? program.m_fsh->m_size : 0;
-						uint32_t numOffsets = 0;
-
-						if (true
-						&& (constantsChanged || hasPredefined)
-						&& (0 < vsSize || 0 < fsSize)
-						   )
+						const uint32_t numOffsets = (0 < vsSize) + (0 < fsSize);
+						if (0 < numOffsets && (constantsChanged || hasPredefined) )
 						{
-							uniformScratchBuffer.write(sbo, m_vsScratch, vsSize, m_fsScratch, fsSize);
-							numOffsets = (0 < vsSize) + (0 < fsSize);
+							uniformScratchBuffer.write(uniformOffsets, m_vsScratch, vsSize, m_fsScratch, fsSize);
 						}
+						const VkBuffer uniformBuffer = 0 < numOffsets ? uniformOffsets.buffer.vk : VK_NULL_HANDLE;
 
 						bx::HashMurmur2A hash;
 						hash.begin();
 						hash.add(program.m_descriptorSetLayout);
 						hash.add(bindIdx);
-						hash.add(sbo.buffer);
+						hash.add(uniformBuffer);
 						hash.add(vsSize);
 						hash.add(fsSize);
 						const uint32_t bindHash = hash.end();
 
-						if (currentBindHash != bindHash)
+						VkDescriptorSet descriptorSet;
+						const VkResult result = getCachedDescriptorSet(bindHash, program, renderBind, uniformBuffer
+							, _render->m_colorPalette, descriptorSetCount, descriptorSet);
+						if (VK_SUCCESS != result)
 						{
-							currentBindHash = bindHash;
-
-							DescriptorSetMap::const_iterator it = m_descriptorSetMap.find(bindHash);
-							if (it == m_descriptorSetMap.end() )
+							if (VK_ERROR_DEVICE_LOST == result)
 							{
-								VkDescriptorSet descriptorSet = getDescriptorSet(
-									  program
-									, renderBind
-									, sbo.buffer
-									, _render->m_colorPalette
-									);
-
-								m_descriptorSetMap.insert(stl::make_pair(bindHash, descriptorSet) );
-								currentDescriptorSet = descriptorSet;
-
-								descriptorSetCount++;
+								return;
 							}
-							else
-							{
-								currentDescriptorSet = it->second;
-							}
+							continue;
 						}
 
 						vkCmdBindDescriptorSets(
@@ -10897,9 +11140,9 @@ VK_DESTROY
 							, program.m_pipelineLayout
 							, 0
 							, 1
-							, &currentDescriptorSet
+							, &descriptorSet
 							, numOffsets
-							, sbo.offsets
+							, uniformOffsets.offsets
 							);
 					}
 
@@ -11312,6 +11555,10 @@ VK_DESTROY
 			}
 
 			dbgTextSubmit(this, _textVideoMemBlitter, tvm);
+			if (isDeviceRemoved() )
+			{
+				return;
+			}
 
 			BGFX_VK_PROFILER_END();
 		}
@@ -11320,6 +11567,10 @@ VK_DESTROY
 			BGFX_VK_PROFILER_BEGIN_LITERAL("debugtext", kColorFrame);
 
 			dbgTextSubmit(this, _textVideoMemBlitter, _render->m_textVideoMem);
+			if (isDeviceRemoved() )
+			{
+				return;
+			}
 
 			BGFX_VK_PROFILER_END();
 		}

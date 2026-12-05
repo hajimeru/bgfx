@@ -1613,6 +1613,7 @@ namespace bgfx { namespace gl
 		uint32_t m_eglLastWindowFault = 0;
 		uint32_t m_eglLastPresentFault = 0;
 		uint32_t m_eglWindowGeneration = 0;
+		uintptr_t m_eglNativeWindow = 0;
 		uint8_t  m_eglFailureStreak = 0;
 		uint8_t  m_eglPresentFailures = 0;
 #endif

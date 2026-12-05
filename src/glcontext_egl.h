@@ -68,8 +68,11 @@ namespace bgfx { namespace gl
 		void import();
 #if BX_PLATFORM_LINUX
 		int32_t swapStatus(SwapChainGL* _swapChain = NULL, const char** _operation = NULL);
+		SwapChainGL* createSwapChainStatus(void* _nwh, int32_t _width, int32_t _height, int32_t& _result, const char*& _operation, bool& _restoreFailed);
+		int32_t destroySwapChainStatus(SwapChainGL* _swapChain);
 		void abandon();
 		bool m_contextLost = false;
+		SwapChainGL* m_retiringSwapChain = NULL;
 		void* currentContext() const;
 		void* contextFor(const SwapChainGL* _swapChain) const;
 		uintptr_t nativeWindowFor(const SwapChainGL* _swapChain) const;

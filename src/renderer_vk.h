@@ -477,19 +477,23 @@ VK_DESTROY_FUNC(DescriptorSet);
 			, m_deviceMem()
 			, m_size(0)
 			, m_flags(BGFX_BUFFER_NONE)
-			, m_dynamic(false)
 		{
 		}
 
-		void create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, uint16_t _flags, bool _vertex, uint32_t _stride = 0);
-		void update(VkCommandBuffer _commandBuffer, uint32_t _offset, uint32_t _size, void* _data, bool _discard = false);
+		VkResult create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, uint16_t _flags, bool _vertex);
+		VkResult update(VkCommandBuffer _commandBuffer, uint32_t _offset, uint32_t _size, void* _data, bool _discard = false);
 		void destroy();
+		bool isUsable() const { return VK_NULL_HANDLE != m_buffer && 0 == m_failedEnd; }
 
 		VkBuffer m_buffer;
 		DeviceMemoryAllocationVK m_deviceMem;
 		uint32_t m_size;
 		uint16_t m_flags;
-		bool m_dynamic;
+		uint32_t m_initializedBegin = 0;
+		uint32_t m_initializedEnd = 0;
+		uint32_t m_failedBegin = 0;
+		uint32_t m_failedEnd = 0;
+		bool m_dedicated = false;
 	};
 
 	typedef BufferVK IndexBufferVK;
@@ -502,7 +506,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 	struct VertexBufferVK : public BufferVK
 	{
-		void create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, VertexLayoutHandle _layoutHandle, uint16_t _flags);
+		VkResult create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, VertexLayoutHandle _layoutHandle, uint16_t _flags);
 
 		VertexLayoutHandle m_layoutHandle;
 	};
@@ -798,6 +802,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		VkResult update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution);
 
 		VkResult createSurface();
+		VkResult getSurfaceExtent(VkSurfaceCapabilitiesKHR& _capabilities, VkExtent2D& _extent) const;
 		VkResult createSwapChain();
 		VkResult createAttachments(VkCommandBuffer _commandBuffer);
 		VkResult createFrameBuffer();
@@ -924,6 +929,8 @@ VK_DESTROY_FUNC(DescriptorSet);
 		uint32_t m_width;
 		uint32_t m_height;
 		uint16_t m_denseIdx;
+		uint32_t m_requestedWidth = 0;
+		uint32_t m_requestedHeight = 0;
 		uint8_t  m_num;
 		uint8_t  m_numTh;
 		Attachment m_attachment[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
