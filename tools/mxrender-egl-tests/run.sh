@@ -13,9 +13,11 @@ if [ "${1:-}" = --recovery ]; then
     set -- timer timer-control occlusion occlusion-control occlusion-reuse resize resize-control \
         resize-flip-after screenshot screenshot-control msaa last-msaa-blit fault-control fault-bind \
         fault-bind-repeat fault-draw fault-draw-strict fault-read fault-query fault-timer fault-pending \
-        fault-pre fault-post fault-present fault-lost fault-lost-main fault-compute fault-resolve \
+        fault-timerpool fault-occpool fault-timeralloc fault-occalloc fault-marker fault-label \
+        fault-label-pending fault-marker-strict fault-label-strict fault-timeralloc-strict fault-occalloc-strict \
+        fault-pre fault-post fault-present fault-present-repeat fault-lost fault-lost-main fault-compute fault-resolve \
         fault-main fault-init fault-copy fault-rtt fault-shotbind fault-shotlost fault-download \
-        fault-bind-flip-before fault-bind-precise "$@"
+        fault-bind-flip-before fault-bind-precise fault-bind-blit fault-interval fault-interval-resize fault-viewbind "$@"
 fi
 
 gcc -shared -fPIC -O2 "$sources/trace.c" -o "$output/trace.so" -ldl -lEGL

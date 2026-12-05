@@ -90,6 +90,11 @@
       "description": "Retain context addresses and mark truncated fallback logs",
       "dependency": "bgfx",
       "commit": "677db8ff1555a059e0e0d519e3e23229883e7b96"
+    },
+    {
+      "description": "Contain rendering faults and retire Vulkan swapchains",
+      "dependency": "bgfx",
+      "commit": "8e83033759518734b8c2b08fd5cb81b7abba3d8e"
     }
   ]
 }

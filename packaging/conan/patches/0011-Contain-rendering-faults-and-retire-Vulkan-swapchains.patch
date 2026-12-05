@@ -1,0 +1,3149 @@
+From 8e83033759518734b8c2b08fd5cb81b7abba3d8e Mon Sep 17 00:00:00 2001
+From: pengwushao <pengwushao>
+Date: Sat, 5 Dec 2026 09:52:18 +0800
+Subject: [PATCH] Contain rendering faults and retire Vulkan swapchains
+
+---
+ src/bgfx.cpp          |  43 ++-
+ src/bgfx_p.h          |  30 +-
+ src/glcontext_egl.cpp |  39 ++-
+ src/glcontext_egl.h   |   5 +-
+ src/renderer_gl.cpp   | 543 ++++++++++++++++++++++-------
+ src/renderer_gl.h     |  91 +++--
+ src/renderer_noop.cpp |   6 +-
+ src/renderer_vk.cpp   | 769 +++++++++++++++++++++++++++++++++---------
+ src/renderer_vk.h     |  56 ++-
+ 9 files changed, 1243 insertions(+), 339 deletions(-)
+
+diff --git a/src/bgfx.cpp b/src/bgfx.cpp
+index 7e0b8de9ba57..843f9e2aa7be 100644
+--- a/src/bgfx.cpp
++++ b/src/bgfx.cpp
+@@ -653,6 +653,16 @@ namespace bgfx
+ 		}
+ 	}
+ 
++	void notifyScreenshotFailure(FrameBufferHandle _handle, const char* _token)
++	{
++		notifyOpenGLFault({ OpenGLFaultAction::FailScreenshot, 0, 0, kInvalidHandle, _handle.idx, 0, 0, _token, NULL });
++	}
++
++	void notifyReadbackFailure(const void* _data)
++	{
++		notifyOpenGLFault({ OpenGLFaultAction::FailReadback, 0, 0, kInvalidHandle, kInvalidHandle, 0, 0, NULL, _data });
++	}
++
+ 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...)
+ 	{
+ 		va_list argList;
+@@ -2972,6 +2982,10 @@ namespace bgfx
+ 	{
+ 		if (m_renderCtx->isDeviceRemoved() )
+ 		{
++			if (RendererType::Vulkan == g_caps.rendererType)
++			{
++				notifyOpenGLFault({ OpenGLFaultAction::RetireDevice, 0, 0, kInvalidHandle, kInvalidHandle, 0, 0, NULL, NULL });
++			}
+ 			rendererDestroy(m_renderCtx);
+ 
+ 			Init init;
+@@ -3031,12 +3045,15 @@ namespace bgfx
+ 					BGFX_PROFILER_SCOPE("bgfx/Render submit", kColorSubmit);
+ 					m_renderCtx->submit(m_render, m_clearQuad, m_mipGen, m_textVideoMemBlitter);
+ 					m_flipped = false;
++					if (RendererType::Vulkan == g_caps.rendererType
+ #if BX_PLATFORM_LINUX
+-					if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
++					||  RendererType::OpenGL == g_caps.rendererType
++					||  RendererType::OpenGLES == g_caps.rendererType
++#endif
++					   )
+ 					{
+ 						retireRemovedRenderer();
+ 					}
+-#endif
+ 				}
+ 
+ 				{
+@@ -3045,12 +3062,15 @@ namespace bgfx
+ 					{
+ 						const ScreenShot& screenShot = m_render->m_screenShot[ii];
+ 						m_renderCtx->requestScreenShot(screenShot.handle, screenShot.filePath.getCPtr() );
++						if (RendererType::Vulkan == g_caps.rendererType
+ #if BX_PLATFORM_LINUX
+-						if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
++						||  RendererType::OpenGL == g_caps.rendererType
++						||  RendererType::OpenGLES == g_caps.rendererType
++#endif
++						   )
+ 						{
+ 							retireRemovedRenderer();
+ 						}
+-#endif
+ 					}
+ 				}
+ 			}
+@@ -3499,6 +3519,10 @@ namespace bgfx
+ 
+ 		do
+ 		{
++			if (m_rendererInitialized && RendererType::Vulkan == g_caps.rendererType)
++			{
++				retireRemovedRenderer();
++			}
+ 			uint8_t command;
+ 			_cmdbuf.read(command);
+ 
+@@ -3896,6 +3920,17 @@ namespace bgfx
+ 				}
+ 				break;
+ 
++			case CommandBuffer::RejectScreenShot:
++				{
++					FrameBufferHandle handle;
++					_cmdbuf.read(handle);
++					uint16_t length;
++					_cmdbuf.read(length);
++					const char* token = reinterpret_cast<const char*>(_cmdbuf.skip(length) );
++					notifyScreenshotFailure(handle, token);
++				}
++				break;
++
+ 			case CommandBuffer::ResizeTexture:
+ 				{
+ 					BGFX_PROFILER_SCOPE("ResizeTexture", kColorResource);
+diff --git a/src/bgfx_p.h b/src/bgfx_p.h
+index 650645148a8d..c2d0b7f45d3f 100644
+--- a/src/bgfx_p.h
++++ b/src/bgfx_p.h
+@@ -75,6 +75,8 @@ namespace bgfx
+ 
+ 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...);
+ 	void notifyOpenGLFault(const OpenGLFault& _fault);
++	void notifyScreenshotFailure(FrameBufferHandle _handle, const char* _token);
++	void notifyReadbackFailure(const void* _data);
+ 
+ 	inline bool operator==(const VertexLayoutHandle& _lhs, const VertexLayoutHandle& _rhs) { return _lhs.idx == _rhs.idx; }
+ 	inline bool operator==(const UniformHandle& _lhs,    const UniformHandle&    _rhs) { return _lhs.idx == _rhs.idx; }
+@@ -1097,6 +1099,7 @@ namespace bgfx
+ 			DestroyFrameBuffer,
+ 			DestroyUniform,
+ 			ReadTexture,
++			RejectScreenShot,
+ 		};
+ 
+ 		void resize(uint32_t _capacity = 0)
+@@ -6612,31 +6615,46 @@ namespace bgfx
+ 				if (!fbr.m_window)
+ 				{
+ 					BX_TRACE("requestScreenShot can be done only for window frame buffer handles (handle: %d).", _handle.idx);
++					rejectScreenShot(_handle, _filePath);
+ 					return;
+ 				}
+ 			}
+ 
+-			if (m_submit->m_numScreenShots >= BGFX_CONFIG_MAX_SCREENSHOTS)
+-			{
+-				BX_TRACE("Only %d screenshots can be requested.", BGFX_CONFIG_MAX_SCREENSHOTS);
+-				return;
+-			}
+-
+ 			for (uint8_t ii = 0, num = m_submit->m_numScreenShots; ii < num; ++ii)
+ 			{
+ 				const ScreenShot& screenShot = m_submit->m_screenShot[ii];
+ 				if (screenShot.handle.idx == _handle.idx)
+ 				{
+ 					BX_TRACE("Already requested screenshot on handle %d.", _handle.idx);
++					if (0 != bx::strCmp(screenShot.filePath.getCPtr(), _filePath) )
++					{
++						rejectScreenShot(_handle, _filePath);
++					}
+ 					return;
+ 				}
+ 			}
+ 
++			if (m_submit->m_numScreenShots >= BGFX_CONFIG_MAX_SCREENSHOTS)
++			{
++				BX_TRACE("Only %d screenshots can be requested.", BGFX_CONFIG_MAX_SCREENSHOTS);
++				rejectScreenShot(_handle, _filePath);
++				return;
++			}
++
+ 			ScreenShot& screenShot = m_submit->m_screenShot[m_submit->m_numScreenShots++];
+ 			screenShot.handle = _handle;
+ 			screenShot.filePath.set(_filePath);
+ 		}
+ 
++		void rejectScreenShot(FrameBufferHandle _handle, const char* _filePath)
++		{
++			bx::FilePath path;
++			path.set(_filePath);
++			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::RejectScreenShot);
++			cmdbuf.write(_handle);
++			cmdbuf.write(bx::StringView(path.getCPtr() ) );
++		}
++
+ 		BGFX_API_FUNC(void setPaletteColor(uint8_t _index, const float _rgba[4]) )
+ 		{
+ 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+diff --git a/src/glcontext_egl.cpp b/src/glcontext_egl.cpp
+index 9f9353f0edb4..ade0109b3867 100644
+--- a/src/glcontext_egl.cpp
++++ b/src/glcontext_egl.cpp
+@@ -626,7 +626,8 @@ WL_EGL_IMPORT
+ 			m_current = NULL;
+ 
+ 			m_swapInterval = !!(_resolution.reset & BGFX_RESET_VSYNC) ? 1 : 0;
+-			eglSwapInterval(m_display, m_swapInterval);
++			const int32_t intervalError = applySwapInterval();
++			BGFX_FATAL(EGL_SUCCESS == intervalError, Fatal::UnableToInitialize, "eglSwapInterval failed: 0x%x", intervalError);
+ 		}
+ 
+ 		import();
+@@ -684,7 +685,7 @@ WL_EGL_IMPORT
+ #	endif // BX_PLATFORM_RPI
+ 	}
+ 
+-	void GlContext::resize(const Resolution& _resolution)
++	int32_t GlContext::resize(const Resolution& _resolution)
+ 	{
+ #	if BX_PLATFORM_ANDROID
+ 		if (NULL != m_display)
+@@ -735,8 +736,24 @@ WL_EGL_IMPORT
+ 			// Apply to the currently-bound (main) surface. Secondary SwapChainGL surfaces
+ 			// get the value applied lazily in makeCurrent() when they become current, since
+ 			// eglSwapInterval is per-surface.
+-			EGL_CHECK(eglSwapInterval(m_display, m_swapInterval) );
++			return applySwapInterval();
+ 		}
++		return EGL_SUCCESS;
++	}
++
++	int32_t GlContext::applySwapInterval()
++	{
++		if (NULL != m_display && EGL_TRUE != eglSwapInterval(m_display, m_swapInterval) )
++		{
++			const EGLint error = eglGetError();
++			bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL operation=eglSwapInterval error=0x%x interval=%d\n", error, m_swapInterval);
++			if (EGL_CONTEXT_LOST == error)
++			{
++				return error;
++			}
++			// The surface is already bound. A rejected interval only affects pacing.
++		}
++		return EGL_SUCCESS;
+ 	}
+ 
+ 	uint64_t GlContext::getCaps() const
+@@ -817,11 +834,7 @@ WL_EGL_IMPORT
+ #endif
+ 
+ 			// eglSwapInterval is per-surface and must follow the surface switch.
+-			if (NULL != m_display && EGL_TRUE != eglSwapInterval(m_display, m_swapInterval) )
+-			{
+-				const EGLint error = eglGetError();
+-				return EGL_SUCCESS != error ? error : EGL_BAD_SURFACE;
+-			}
++			return applySwapInterval();
+ 		}
+ 		return EGL_SUCCESS;
+ 	}
+@@ -832,8 +845,12 @@ WL_EGL_IMPORT
+ 		m_contextLost = true;
+ 		m_current = NULL;
+ 	}
+-	int32_t GlContext::swapStatus(SwapChainGL* _swapChain)
++	int32_t GlContext::swapStatus(SwapChainGL* _swapChain, const char** _operation)
+ 	{
++		if (NULL != _operation)
++		{
++			*_operation = "eglMakeCurrent";
++		}
+ 		const int32_t bindError = makeCurrentStatus(_swapChain);
+ 		if (EGL_SUCCESS != bindError)
+ 		{
+@@ -843,6 +860,10 @@ WL_EGL_IMPORT
+ 		{
+ 			return EGL_SUCCESS;
+ 		}
++		if (NULL != _operation)
++		{
++			*_operation = "eglSwapBuffers";
++		}
+ 		const EGLSurface surface = NULL == _swapChain ? m_surface : _swapChain->m_surface;
+ 		if (EGL_TRUE == eglSwapBuffers(m_display, surface) )
+ 		{
+diff --git a/src/glcontext_egl.h b/src/glcontext_egl.h
+index 5616b0fed208..abaf827ca1f1 100644
+--- a/src/glcontext_egl.h
++++ b/src/glcontext_egl.h
+@@ -55,7 +55,8 @@ namespace bgfx { namespace gl
+ 
+ 		void create(const Resolution& _resolution);
+ 		void destroy();
+-		void resize(const Resolution& _resolution);
++		int32_t resize(const Resolution& _resolution);
++		int32_t applySwapInterval();
+ 
+ 		uint64_t getCaps() const;
+ 		SwapChainGL* createSwapChain(void* _nwh, int32_t _width, int32_t _height);
+@@ -66,7 +67,7 @@ namespace bgfx { namespace gl
+ 
+ 		void import();
+ #if BX_PLATFORM_LINUX
+-		int32_t swapStatus(SwapChainGL* _swapChain = NULL);
++		int32_t swapStatus(SwapChainGL* _swapChain = NULL, const char** _operation = NULL);
+ 		void abandon();
+ 		bool m_contextLost = false;
+ 		void* currentContext() const;
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+index 5990c011c23c..2dfe6af0ea79 100644
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -20,7 +20,6 @@ namespace bgfx { namespace gl
+ 	static thread_local uint32_t s_eglFaultSerial;
+ 	static thread_local const GlContext* s_eglQueryContext;
+ 	static thread_local uint32_t s_eglQueryFrame;
+-	static constexpr uint8_t kEglWindowFailureLimit = 3;
+ 
+ 	struct EglGlEvent
+ 	{
+@@ -34,10 +33,15 @@ namespace bgfx { namespace gl
+ 	{
+ 		const char* file;
+ 		const char* call;
++		const char* phase;
++		const char* origin;
+ 		void* context;
+-		uint32_t frame;
++		uint32_t lastFrame;
+ 		uint32_t fault;
++		uint32_t generation;
++		GLenum error;
+ 		uint16_t line;
++		uint16_t window;
+ 	};
+ 
+ 	static thread_local EglGlEvent s_eglHistory[12] = {};
+@@ -45,6 +49,18 @@ namespace bgfx { namespace gl
+ 	static thread_local EglGlFaultRecord s_eglFaultRecords[16] = {};
+ 	static thread_local uint32_t s_eglRecordCursor;
+ 
++	static void finishEglGlFault(uint32_t _fault)
++	{
++		for (EglGlFaultRecord& record : s_eglFaultRecords)
++		{
++			if (record.fault == _fault)
++			{
++				record = {};
++				return;
++			}
++		}
++	}
++
+ 	void recordEglGlState(const char* _operation, void* _actual, void* _expected, uint32_t _object)
+ 	{
+ 		s_eglHistory[s_eglHistoryCursor++ % BX_COUNTOF(s_eglHistory)] = { _operation, _actual, _expected, _object };
+@@ -64,7 +80,7 @@ namespace bgfx { namespace gl
+ 	struct EglGlFaultScope
+ 	{
+ 		void begin(const GlContext& _glctx, const char* _stage, uint32_t _frame,
+-			uint16_t _view, uint16_t _window, const SwapChainGL* _swapChain, GLuint _fbo, GLuint _vao)
++			uint16_t _view, uint16_t _window, const SwapChainGL* _swapChain, GLuint _fbo, GLuint _vao, uint32_t _generation = 0)
+ 		{
+ 			BX_ASSERT(NULL == s_eglFaultScope, "Nested EGL failure scope.");
+ 			m_glctx = &_glctx;
+@@ -72,6 +88,7 @@ namespace bgfx { namespace gl
+ 			m_frame = _frame;
+ 			m_view = _view;
+ 			m_window = _window;
++			m_generation = _generation;
+ 			m_expected = _glctx.contextFor(_swapChain);
+ 			m_fbo = _fbo;
+ 			m_vao = _vao;
+@@ -109,16 +126,19 @@ namespace bgfx { namespace gl
+ 			for (EglGlFaultRecord& previous : s_eglFaultRecords)
+ 			{
+ 				if (previous.file == _file && previous.call == _call
+-				&& previous.context == actual && previous.line == _line)
++				&& previous.phase == m_stage && previous.origin == _origin
++				&& previous.context == actual && previous.line == _line
++				&& previous.window == m_window && previous.generation == m_generation && previous.error == _error)
+ 				{
+ 					match = &previous;
+ 					break;
+ 				}
+ 			}
+ 
+-			if (NULL != match && m_frame - match->frame < 120)
++			if (NULL != match && m_frame - match->lastFrame < 120)
+ 			{
+ 				m_fault = match->fault;
++				match->lastFrame = m_frame;
+ 				return;
+ 			}
+ 
+@@ -127,10 +147,10 @@ namespace bgfx { namespace gl
+ 				match = &s_eglFaultRecords[s_eglRecordCursor++ % BX_COUNTOF(s_eglFaultRecords)];
+ 			}
+ 			m_fault = ++s_eglFaultSerial;
+-			*match = { _file, _call, actual, m_frame, m_fault, _line };
++			*match = { _file, _call, m_stage, _origin, actual, m_frame, m_fault, m_generation, _error, _line, m_window };
+ 			bgfx::trace(_file, _line
+-				, "EGL GL fault #%u error=0x%x operation=%s origin=%s phase=%s frame=%u view=%u window=%u actualContext=%p expectedContext=%p fbo=%u vao=%u revision=%s renderer=%s\n"
+-				, m_fault, _error, _call, _origin, m_stage, m_frame, m_view, m_window
++				, "EGL GL fault #%u error=0x%x operation=%s origin=%s phase=%s frame=%u view=%u window=%u window_generation=%u actualContext=%p expectedContext=%p fbo=%u vao=%u revision=%s renderer=%s\n"
++				, m_fault, _error, _call, _origin, m_stage, m_frame, m_view, m_window, m_generation
+ 				, actual, m_expected, m_fbo, m_vao, BGFX_REV_SHA1
+ 				, NULL == actual ? "unavailable" : reinterpret_cast<const char*>(glGetString(GL_RENDERER))
+ 				);
+@@ -150,6 +170,7 @@ namespace bgfx { namespace gl
+ 		void* m_expected = NULL;
+ 		uint32_t m_fault = 0;
+ 		uint32_t m_frame = 0;
++		uint32_t m_generation = 0;
+ 		uint16_t m_view = UINT16_MAX;
+ 		uint16_t m_window = UINT16_MAX;
+ 		GLuint m_fbo = 0;
+@@ -219,7 +240,47 @@ namespace bgfx { namespace gl
+ 		}
+ 	}
+ 
+-	bool checkEglQueryCall(const char* _file, uint16_t _line, const char* _call)
++	static EglGlFaultScope describeEglOptionalCall(const char* _phase)
++	{
++		EglGlFaultScope fault;
++		if (NULL != s_eglFaultScope)
++		{
++			fault = *s_eglFaultScope;
++		}
++		else
++		{
++			fault.m_glctx = s_eglQueryContext;
++			fault.m_expected = s_eglQueryContext->contextFor(NULL);
++			fault.m_frame = s_eglQueryFrame;
++		}
++		fault.m_stage = _phase;
++		return fault;
++	}
++
++	bool prepareEglOptionalGlCall(const char* _file, uint16_t _line)
++	{
++		if (!allowEglGlCall())
++		{
++			return false;
++		}
++		const GLenum pending = glGetError();
++		if (GL_NO_ERROR == pending)
++		{
++			return true;
++		}
++		if (NULL != s_eglFaultScope)
++		{
++			s_eglFaultScope->fail(_file, _line, "before optional GL operation", pending, "pending");
++		}
++		else
++		{
++			EglGlFaultScope fault = describeEglOptionalCall("query-boundary");
++			fault.fail(_file, _line, "before optional GL operation", pending, "pending");
++		}
++		return false;
++	}
++
++	bool checkEglOptionalGlCall(const char* _file, uint16_t _line, const char* _call, OptionalGlCall _kind)
+ 	{
+ 		const GLenum error = glGetError();
+ 		if (GL_NO_ERROR == error)
+@@ -227,20 +288,19 @@ namespace bgfx { namespace gl
+ 			return true;
+ 		}
+ 
+-		if (NULL == s_eglQueryContext)
++		const bool allocation = OptionalGlCall::QueryAllocation == _kind;
++		const bool annotation = OptionalGlCall::Annotation == _kind;
++		const bool localError = GL_INVALID_OPERATION == error
++			|| GL_INVALID_ENUM == error
++			|| GL_INVALID_VALUE == error
++			|| (allocation && GL_OUT_OF_MEMORY == error);
++		EglGlFaultScope fault = describeEglOptionalCall(annotation ? "annotation" : allocation ? "query-pool-setup" : "gpu-query");
++		fault.fail(_file, _line, _call, error, "call", localError);
++		if (0 != fault.m_fault)
+ 		{
+-			bgfx::fatal(_file, _line, Fatal::DebugCheck, "%s; GL error 0x%x: %s", _call, error, glEnumName(error) );
+-			return false;
++			const char* action = annotation ? "drop-annotation" : allocation ? "disable-query-pool" : "drop-query";
++			bgfx::trace(_file, _line, "EGL GL fault #%u action=%s frame=%u\n", fault.m_fault, action, fault.m_frame);
+ 		}
+-
+-		EglGlFaultScope* const enclosing = s_eglFaultScope;
+-		s_eglFaultScope = NULL;
+-		EglGlFaultScope fault;
+-		fault.begin(*s_eglQueryContext, "gpu-query", s_eglQueryFrame, UINT16_MAX, UINT16_MAX, NULL, 0, 0);
+-		fault.fail(_file, _line, _call, error, "call");
+-		const uint32_t id = fault.finish();
+-		s_eglFaultScope = enclosing;
+-		bgfx::trace(_file, _line, "EGL GL fault #%u action=drop-query frame=%u\n", id, s_eglQueryFrame);
+ 		return false;
+ 	}
+ #endif
+@@ -3369,6 +3429,8 @@ namespace bgfx { namespace gl
+ 					;
+ 
+ 				m_timerQuerySupport &= true
++					&& NULL != glGenQueries
++					&& NULL != glDeleteQueries
+ 					&& NULL != glQueryCounter
+ 					&& NULL != glGetQueryObjectiv
+ 					&& NULL != glGetQueryObjectui64v
+@@ -3386,6 +3448,7 @@ namespace bgfx { namespace gl
+ 					&& NULL != glDeleteQueries
+ 					&& NULL != glBeginQuery
+ 					&& NULL != glEndQuery
++					&& NULL != glGetQueryObjectiv
+ 					;
+ 
+ 				m_atocSupport = s_extension[Extension::ARB_multisample].m_supported;
+@@ -3564,14 +3627,22 @@ namespace bgfx { namespace gl
+ 					glFramebufferTexture = stubFramebufferTexture;
+ 				}
+ 
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++				s_eglQueryContext = &m_glctx;
++				s_eglQueryFrame = 0;
++#endif
+ 				if (m_timerQuerySupport)
+ 				{
+-					m_gpuTimer.create();
++					m_timerQuerySupport = m_gpuTimer.create();
+ 				}
+ 
+ 				if (m_occlusionQuerySupport)
+ 				{
+-					m_occlusionQuery.create();
++					m_occlusionQuerySupport = m_occlusionQuery.create();
++					if (!m_occlusionQuerySupport)
++					{
++						g_caps.supported &= ~BGFX_CAPS_OCCLUSION_QUERY;
++					}
+ 				}
+ 
+ 				// Init reserved part of view name.
+@@ -3601,9 +3672,9 @@ namespace bgfx { namespace gl
+ 		void shutdown()
+ 		{
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-			s_eglQueryContext = NULL;
+ 			if (m_glctx.m_contextLost)
+ 			{
++				s_eglQueryContext = NULL;
+ 				for (uint32_t ii = 1; ii < m_numWindows; ++ii)
+ 				{
+ 					m_glctx.destroySwapChain(m_frameBuffers[m_windows[ii].idx].m_swapChain);
+@@ -3633,6 +3704,9 @@ namespace bgfx { namespace gl
+ 			{
+ 				m_occlusionQuery.destroy();
+ 			}
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			s_eglQueryContext = NULL;
++#endif
+ 
+ 			destroyMsaaFbo();
+ 			m_glctx.destroy();
+@@ -3686,7 +3760,12 @@ namespace bgfx { namespace gl
+ 
+ 		bool bindMainEglContext(const char* _phase)
+ 		{
+-			const int32_t result = m_glctx.makeCurrentStatus(NULL);
++			int32_t result = m_glctx.makeCurrentStatus(NULL);
++			if (EGL_SUCCESS != result && EGL_CONTEXT_LOST != result)
++			{
++				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL phase=%s operation=eglMakeCurrent error=0x%x action=retry-main-bind\n", _phase, result);
++				result = m_glctx.makeCurrentStatus(NULL);
++			}
+ 			if (EGL_SUCCESS != result)
+ 			{
+ 				suppressEglFrameOutput(retireEglContext(result, BGFX_INVALID_HANDLE, _phase, true) );
+@@ -3697,10 +3776,11 @@ namespace bgfx { namespace gl
+ 
+ 		void flipEglWindow(FrameBufferHandle _handle, FrameBufferGL& _fb)
+ 		{
+-			const int32_t error = m_glctx.swapStatus(_fb.m_swapChain);
++			const char* operation;
++			const int32_t error = m_glctx.swapStatus(_fb.m_swapChain, &operation);
+ 			if (EGL_SUCCESS != error)
+ 			{
+-				BGFX_FATAL(!isEglGlStrict(), Fatal::DebugCheck, "eglSwapBuffers failed: 0x%x", error);
++				BGFX_FATAL(!isEglGlStrict(), Fatal::DebugCheck, "%s failed: 0x%x", operation, error);
+ 				if (retireEglContext(error, _handle, "present") )
+ 				{
+ 					return;
+@@ -3709,20 +3789,21 @@ namespace bgfx { namespace gl
+ 				{
+ 					_fb.m_eglLastPresentFault = ++s_eglFaultSerial;
+ 				}
+-				++_fb.m_eglPresentFailures;
++				if (UINT8_MAX != _fb.m_eglPresentFailures)
++				{
++					++_fb.m_eglPresentFailures;
++				}
+ 				bgfx::trace(__FILE__, uint16_t(__LINE__)
+-					, "EGL GL fault #%u phase=present operation=eglSwapBuffers error=0x%x action=%s window=%u frame=%u actualContext=%p expectedContext=%p\n"
+-					, _fb.m_eglLastPresentFault, error
+-					, _fb.m_eglPresentFailures >= kEglWindowFailureLimit ? "pause-window-until-recreated" : "skip-present"
+-					, _handle.idx, m_eglFrameNum, m_glctx.currentContext(), m_glctx.contextFor(_fb.m_swapChain)
++					, "EGL GL fault #%u phase=present operation=%s error=0x%x action=skip-present window=%u frame=%u actualContext=%p expectedContext=%p window_generation=%u\n"
++					, _fb.m_eglLastPresentFault, operation, error
++					, _handle.idx, m_eglFrameNum, m_glctx.currentContext(), m_glctx.contextFor(_fb.m_swapChain), _fb.m_eglWindowGeneration
+ 					);
+-				notifyEglFault(_fb.m_eglPresentFailures >= kEglWindowFailureLimit
+-					? OpenGLFaultAction::PauseWindow : OpenGLFaultAction::DropWindow, _fb.m_eglLastPresentFault, _handle);
++				notifyEglFault(OpenGLFaultAction::DropWindow, _fb.m_eglLastPresentFault, _handle);
+ 			}
+ 			else if (0 != _fb.m_eglPresentFailures)
+ 			{
+-				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=resume-present window=%u frame=%u\n"
+-					, _fb.m_eglLastPresentFault, _handle.idx, m_eglFrameNum);
++				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=resume-present window=%u frame=%u window_generation=%u\n"
++					, _fb.m_eglLastPresentFault, _handle.idx, m_eglFrameNum, _fb.m_eglWindowGeneration);
+ 				notifyEglFault(OpenGLFaultAction::ResumeWindow, _fb.m_eglLastPresentFault, _handle);
+ 				_fb.m_eglPresentFailures = 0;
+ 				_fb.m_eglLastPresentFault = 0;
+@@ -3761,7 +3842,11 @@ namespace bgfx { namespace gl
+ #elif BGFX_USE_EGL
+ 				m_glctx.makeCurrent(NULL);
+ #endif
+-				if (m_needPresent)
++				if (m_needPresent
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++				&& 0 == m_eglMainOutputFault
++#endif
++				)
+ 				{
+ 					m_needPresent = false;
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+@@ -4138,9 +4223,9 @@ namespace bgfx { namespace gl
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+ 			if (const uint32_t fault = scope.finish(); 0 != fault)
+ 			{
++				setEglFramebufferContentFault(frameBuffer, fault);
+ 				frameBuffer.destroy();
+ 				frameBuffer.m_eglResourceFault = fault;
+-				m_eglPreFrameFault = fault;
+ 				GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_backBufferFbo) );
+ 				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=discard-incomplete-fbo handle=%u\n", fault, _handle.idx);
+ 			}
+@@ -4249,14 +4334,16 @@ namespace bgfx { namespace gl
+ 			||  0 == height)
+ 			{
+ 				BX_TRACE("Unable to capture screenshot %s.", _filePath);
++				notifyScreenshotFailure(_handle, _filePath);
+ 				return;
+ 			}
+ 
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-			if (0 != m_eglFrameResourceFault)
++			const uint32_t outputFault = 0 != m_eglFrameResourceFault || isValid(_handle) ? m_eglFrameResourceFault : m_eglMainOutputFault;
++			if (0 != outputFault)
+ 			{
+-				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-screenshot\n", m_eglFrameResourceFault);
+-				notifyEglFault(OpenGLFaultAction::FailScreenshot, m_eglFrameResourceFault, _handle, _filePath);
++				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-screenshot\n", outputFault);
++				notifyEglFault(OpenGLFaultAction::FailScreenshot, outputFault, _handle, _filePath);
+ 				return;
+ 			}
+ #endif
+@@ -4353,21 +4440,39 @@ namespace bgfx { namespace gl
+ 
+ 		void setMarker(const char* _marker, uint16_t _len) override
+ 		{
+-			GL_CHECK(glInsertEventMarker(_len, _marker) );
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (glInsertEventMarker == stubInsertEventMarker)
++			{
++				return;
++			}
++#endif
++			GL_OPTIONAL_CHECK(Annotation, glInsertEventMarker(_len, _marker) );
+ 		}
+ 
+ 		virtual void setName(Handle _handle, const char* _name, uint16_t _len) override
+ 		{
+ 			const uint16_t len = bx::min<uint16_t>(_len, 0 < m_maxLabelLen ? m_maxLabelLen - 1 : 0);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (glObjectLabel == stubObjectLabel)
++			{
++				return;
++			}
++			// Resource names can be executed before submit has opened a rendering scope.
++			EglGlFaultScope annotation;
++			if (NULL == s_eglFaultScope)
++			{
++				annotation.begin(m_glctx, "resource-annotation", m_eglFrameNum, UINT16_MAX, UINT16_MAX, NULL, m_currentFbo, m_vao);
++			}
++#endif
+ 
+ 			switch (_handle.type)
+ 			{
+ 			case Handle::IndexBuffer:
+-				GL_CHECK(glObjectLabel(GL_BUFFER, m_indexBuffers[_handle.idx].m_id, len, _name) );
++				GL_OPTIONAL_CHECK(Annotation, glObjectLabel(GL_BUFFER, m_indexBuffers[_handle.idx].m_id, len, _name) );
+ 				break;
+ 
+ 			case Handle::Shader:
+-				GL_CHECK(glObjectLabel(GL_SHADER, m_shaders[_handle.idx].m_id, len, _name) );
++				GL_OPTIONAL_CHECK(Annotation, glObjectLabel(GL_SHADER, m_shaders[_handle.idx].m_id, len, _name) );
+ 				break;
+ 
+ 			case Handle::Texture:
+@@ -4375,23 +4480,29 @@ namespace bgfx { namespace gl
+ 					GLint id = m_textures[_handle.idx].m_id;
+ 					if (0 != id)
+ 					{
+-						GL_CHECK(glObjectLabel(GL_TEXTURE, id, len, _name) );
++						GL_OPTIONAL_CHECK(Annotation, glObjectLabel(GL_TEXTURE, id, len, _name) );
+ 					}
+ 					else
+ 					{
+-						GL_CHECK(glObjectLabel(GL_RENDERBUFFER, m_textures[_handle.idx].m_rbo, len, _name) );
++						GL_OPTIONAL_CHECK(Annotation, glObjectLabel(GL_RENDERBUFFER, m_textures[_handle.idx].m_rbo, len, _name) );
+ 					}
+ 				}
+ 				break;
+ 
+ 			case Handle::VertexBuffer:
+-				GL_CHECK(glObjectLabel(GL_BUFFER, m_vertexBuffers[_handle.idx].m_id, len, _name) );
++				GL_OPTIONAL_CHECK(Annotation, glObjectLabel(GL_BUFFER, m_vertexBuffers[_handle.idx].m_id, len, _name) );
+ 				break;
+ 
+ 			default:
+ 				BX_ASSERT(false, "Invalid handle type?! %d", _handle.type);
+ 				break;
+ 			}
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (const uint32_t pending = annotation.finish(); 0 != pending)
++			{
++				m_eglPendingAnnotationFault = pending;
++			}
++#endif
+ 		}
+ 
+ 		void submitBlit(BlitState& _bs, uint16_t _view);
+@@ -4528,6 +4639,12 @@ namespace bgfx { namespace gl
+ 				m_textVideoMem.clear();
+ 
+ 				setRenderContextSize(m_resolution);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++				if (m_glctx.m_contextLost)
++				{
++					return;
++				}
++#endif
+ 				updateCapture();
+ 
+ 				for (uint32_t ii = 0; ii < BX_COUNTOF(m_frameBuffers); ++ii)
+@@ -4577,7 +4694,7 @@ namespace bgfx { namespace gl
+ 					m_rtMsaa = false;
+ 					m_fbDiscard = BGFX_CLEAR_NONE;
+ 					setEglFramebufferContentFault(frameBuffer, id);
+-					suppressEglFrameOutput(id);
++					GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_currentFbo) );
+ 					return;
+ 				}
+ #endif
+@@ -4640,7 +4757,7 @@ namespace bgfx { namespace gl
+ 			m_vaoOnSwapChain = false;
+ 		}
+ 
+-		void restoreDefaultContext()
++		bool restoreDefaultContext()
+ 		{
+ 			// Shared EGL contexts still have separate vertex array namespaces.
+ 			const bool replaceVao = m_vaoOnSwapChain;
+@@ -4648,11 +4765,19 @@ namespace bgfx { namespace gl
+ 			{
+ 				destroyVertexArray();
+ 			}
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (!bindMainEglContext("restore-main") )
++			{
++				return false;
++			}
++#else
+ 			m_glctx.makeCurrent(NULL);
++#endif
+ 			if (replaceVao)
+ 			{
+ 				createVertexArray(false);
+ 			}
++			return true;
+ 		}
+ 
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+@@ -4676,6 +4801,13 @@ namespace bgfx { namespace gl
+ 			notifyEglFault(OpenGLFaultAction::FailReadback, _id, BGFX_INVALID_HANDLE, NULL, _destination);
+ 		}
+ 
++		void suppressEglMainOutput(uint32_t _fault)
++		{
++			m_eglMainOutputFault = _fault;
++			m_needPresent = false;
++			bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-main-output frame=%u\n", _fault, m_eglFrameNum);
++		}
++
+ 		void suppressEglFrameOutput(uint32_t _fault)
+ 		{
+ 			m_eglFrameResourceFault = _fault;
+@@ -4729,7 +4861,8 @@ namespace bgfx { namespace gl
+ 				m_eglViewClearedColor = false;
+ 				m_eglLastBindings = NULL;
+ 				m_eglViewFault.begin(m_glctx, NULL != swapChain ? "window-view" : "main-view"
+-					, m_eglFrameNum, m_eglView, _fbh.idx, swapChain, m_currentFbo, m_vao);
++					, m_eglFrameNum, m_eglView, _fbh.idx, swapChain, m_currentFbo, m_vao
++					, NULL != swapChain ? fb->m_eglWindowGeneration : 0);
+ 				bool& installed = NULL != swapChain ? fb->m_eglDebugCallback : m_eglMainDebugCallback;
+ 				if (allowEglGlCall() && !installed && eglPreciseCheck(m_eglView, _fbh.idx)
+ 				&& s_extension[Extension::KHR_debug].m_supported && NULL != glDebugMessageCallback)
+@@ -4765,24 +4898,32 @@ namespace bgfx { namespace gl
+ 				}
+ 				m_fbDiscard = BGFX_CLEAR_NONE;
+ 				m_rtMsaa = false;
+-				if (!isValid(m_fbh) || NULL == m_frameBuffers[m_fbh.idx].m_swapChain || m_eglViewWritesShared)
++				if (m_eglViewWritesShared)
+ 				{
+ 					suppressEglFrameOutput(fault);
+ 					return;
+ 				}
++				if (!isValid(m_fbh))
++				{
++					suppressEglMainOutput(fault);
++					return;
++				}
+ 				FrameBufferGL& fb = m_frameBuffers[m_fbh.idx];
++				if (NULL == fb.m_swapChain)
++				{
++					return; // The attachments carry the fault to actual readers.
++				}
+ 				fb.m_eglFrameFailed = true;
+ 				fb.m_eglLastWindowFault = fault;
+ 				fb.m_needPresent = false;
+-				++fb.m_eglFailureStreak;
+-				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=%s window=%u frame=%u\n"
+-					, fault
+-					, fb.m_eglFailureStreak >= kEglWindowFailureLimit ? "pause-window-until-recreated" : "skip-window-output"
+-					, m_fbh.idx
+-					, m_eglFrameNum
++				if (UINT8_MAX != fb.m_eglFailureStreak)
++				{
++					++fb.m_eglFailureStreak;
++				}
++				bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-window-output window=%u frame=%u window_generation=%u\n"
++					, fault, m_fbh.idx, m_eglFrameNum, fb.m_eglWindowGeneration
+ 					);
+-				notifyEglFault(fb.m_eglFailureStreak >= kEglWindowFailureLimit
+-					? OpenGLFaultAction::PauseWindow : OpenGLFaultAction::DropWindow, fault, m_fbh);
++				notifyEglFault(OpenGLFaultAction::DropWindow, fault, m_fbh);
+ 			}
+ 		}
+ #endif
+@@ -4797,7 +4938,14 @@ namespace bgfx { namespace gl
+ 			}
+ 
+ 			destroyVertexArray();
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (!bindMainEglContext("view-restore-main") )
++			{
++				return 0;
++			}
++#else
+ 			m_glctx.makeCurrent(NULL);
++#endif
+ 			bool swapChain = false;
+ 
+ 			if (!isValid(_fbh) )
+@@ -4812,7 +4960,36 @@ namespace bgfx { namespace gl
+ 				_height = frameBuffer.m_height;
+ 				if (UINT16_MAX != frameBuffer.m_denseIdx)
+ 				{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++					const int32_t error = m_glctx.makeCurrentStatus(frameBuffer.m_swapChain);
++					if (EGL_SUCCESS != error)
++					{
++						if (const uint32_t lost = retireEglContext(error, _fbh, "view-make-current"); 0 != lost)
++						{
++							suppressEglFrameOutput(lost);
++							return 0;
++						}
++						BGFX_FATAL(!isEglGlStrict(), Fatal::DebugCheck, "eglMakeCurrent failed: 0x%x", error);
++						const uint32_t id = ++s_eglFaultSerial;
++						frameBuffer.m_eglFrameFailed = true;
++						frameBuffer.m_eglLastWindowFault = id;
++						frameBuffer.m_eglFailureStreak = 1;
++						frameBuffer.m_needPresent = false;
++						bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u phase=window-view operation=eglMakeCurrent error=0x%x action=skip-window-output window=%u frame=%u window_generation=%u\n"
++							, id, error, _fbh.idx, m_eglFrameNum, frameBuffer.m_eglWindowGeneration);
++						notifyEglFault(OpenGLFaultAction::DropWindow, id, _fbh);
++						// Failed EGL binds leave the main context current.
++						m_fbh = BGFX_INVALID_HANDLE;
++						m_fbDiscard = BGFX_CLEAR_NONE;
++						m_rtMsaa = false;
++						m_currentFbo = m_msaaBackBufferFbo;
++						GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, m_currentFbo) );
++						createVertexArray(false);
++						return 0;
++					}
++#else
+ 					m_glctx.makeCurrent(frameBuffer.m_swapChain);
++#endif
+ 					swapChain = true;
+ #if !(BGFX_USE_EGL && BX_PLATFORM_LINUX)
+ 					GL_CHECK(glFrontFace(GL_CW) );
+@@ -5146,7 +5323,15 @@ namespace bgfx { namespace gl
+ 			{
+ 				destroyMsaaFbo();
+ 
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++				if (const int32_t error = m_glctx.resize(_resolution); EGL_SUCCESS != error)
++				{
++					suppressEglFrameOutput(retireEglContext(error, BGFX_INVALID_HANDLE, "resize-swap-interval") );
++					return;
++				}
++#else
+ 				m_glctx.resize(_resolution);
++#endif
+ 
+ 				uint32_t msaa = (_resolution.reset & BGFX_RESET_MSAA_MASK)>>BGFX_RESET_MSAA_SHIFT;
+ 				msaa = bx::min(m_maxMsaa, msaa == 0 ? 0 : 1<<msaa);
+@@ -5280,6 +5465,8 @@ namespace bgfx { namespace gl
+ 		{
+ 			m_occlusionQuery.resolve(_render);
+ 			return m_occlusionQuery.m_unavailable[_handle.idx]
++				|| (BX_ENABLED(BGFX_USE_EGL && BX_PLATFORM_LINUX)
++					&& (!m_occlusionQuerySupport || INT32_MIN == _render->m_occlusion[_handle.idx]) )
+ 				|| _visible == (0 != _render->m_occlusion[_handle.idx]);
+ 		}
+ 
+@@ -5846,8 +6033,10 @@ namespace bgfx { namespace gl
+ 		GlContext m_glctx;
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+ 		EglGlFaultScope m_eglViewFault;
+-		uint32_t m_eglPreFrameFault = 0;
++
+ 		uint32_t m_eglFrameResourceFault = 0;
++		uint32_t m_eglPendingAnnotationFault = 0;
++		uint32_t m_eglMainOutputFault = 0;
+ 		uint32_t m_eglFrameNum = 0;
+ 		uint32_t m_eglNextWindowGeneration = 0;
+ 		uint16_t m_eglView = UINT16_MAX;
+@@ -8865,13 +9054,18 @@ namespace bgfx { namespace gl
+ 		GL_CHECK(glInvalidateFramebuffer(GL_FRAMEBUFFER, idx, buffers) );
+ 	}
+ 
+-	void OcclusionQueryGL::create()
++	bool OcclusionQueryGL::create()
+ 	{
+ 		for (uint32_t ii = 0; ii < BX_COUNTOF(m_query); ++ii)
+ 		{
+ 			Query& query = m_query[ii];
+-			GL_CHECK(glGenQueries(1, &query.m_id) );
++			if (!GL_OPTIONAL_CHECK(QueryAllocation, glGenQueries(1, &query.m_id) ) )
++			{
++				destroy();
++				return false;
++			}
+ 		}
++		return true;
+ 	}
+ 
+ 	void OcclusionQueryGL::destroy()
+@@ -8879,19 +9073,38 @@ namespace bgfx { namespace gl
+ 		for (uint32_t ii = 0; ii < BX_COUNTOF(m_query); ++ii)
+ 		{
+ 			Query& query = m_query[ii];
+-			GL_CHECK(glDeleteQueries(1, &query.m_id) );
++			if (0 != query.m_id)
++			{
++				GL_QUERY_CHECK(glDeleteQueries(1, &query.m_id) );
++				query.m_id = 0;
++			}
+ 		}
+ 	}
+ 
+ 	bool OcclusionQueryGL::begin(Frame* _render, OcclusionQueryHandle _handle)
+ 	{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++		if (0 == m_control.reserve(1) )
++		{
++			resolve(_render);
++			if (0 == m_control.reserve(1) )
++			{
++				fail(_render, _handle);
++				return false;
++			}
++		}
++#else
+ 		while (0 == m_control.reserve(1) )
+ 		{
+ 			resolve(_render, true);
+ 		}
++#endif
+ 
+ 		Query& query = m_query[m_control.m_current];
+ 		query.m_handle = _handle;
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++		query.m_generation = m_generation[_handle.idx];
++#endif
+ 		if (!GL_QUERY_CHECK(glBeginQuery(GL_SAMPLES_PASSED, query.m_id) ) )
+ 		{
+ 			fail(_render, _handle);
+@@ -8925,18 +9138,39 @@ namespace bgfx { namespace gl
+ 	{
+ 		while (0 != m_control.getNumUsed() )
+ 		{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (!allowEglGlCall())
++			{
++				return;
++			}
++#endif
+ 			Query& query = m_query[m_control.m_read];
+ 
+ 			if (isValid(query.m_handle) )
+ 			{
+ 				const OcclusionQueryHandle handle = query.m_handle;
++				const bool publishResult =
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++					query.m_generation == m_generation[handle.idx];
++#else
++					true;
++#endif
+ 				int32_t result = 0;
+ 
+ 				if (!_wait)
+ 				{
+ 					if (!GL_QUERY_CHECK(glGetQueryObjectiv(query.m_id, GL_QUERY_RESULT_AVAILABLE, &result) ) )
+ 					{
+-						fail(_render, handle);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++						if (!allowEglGlCall())
++						{
++							return;
++						}
++#endif
++						if (publishResult)
++						{
++							fail(_render, handle);
++						}
+ 						m_control.consume(1);
+ 						continue;
+ 					}
+@@ -8946,14 +9180,17 @@ namespace bgfx { namespace gl
+ 					}
+ 				}
+ 
+-				if (GL_QUERY_CHECK(glGetQueryObjectiv(query.m_id, GL_QUERY_RESULT, &result) ) )
+-				{
+-					_render->m_occlusion[handle.idx] = result;
+-					m_unavailable[handle.idx] = false;
+-				}
+-				else
++				if (publishResult)
+ 				{
+-					fail(_render, handle);
++					if (GL_QUERY_CHECK(glGetQueryObjectiv(query.m_id, GL_QUERY_RESULT, &result) ) )
++					{
++						_render->m_occlusion[handle.idx] = result;
++						m_unavailable[handle.idx] = false;
++					}
++					else
++					{
++						fail(_render, handle);
++					}
+ 				}
+ 			}
+ 
+@@ -8963,6 +9200,10 @@ namespace bgfx { namespace gl
+ 
+ 	void OcclusionQueryGL::invalidate(OcclusionQueryHandle _handle)
+ 	{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++		// Suppress publication while the old GL queries keep their slots until ready.
++		++m_generation[_handle.idx];
++#else
+ 		const uint32_t size = m_control.m_size;
+ 
+ 		for (uint32_t ii = 0, num = m_control.getNumUsed(); ii < num; ++ii)
+@@ -8973,6 +9214,7 @@ namespace bgfx { namespace gl
+ 				query.m_handle.idx = bgfx::kInvalidHandle;
+ 			}
+ 		}
++#endif
+ 	}
+ 
+ 	static bool isCompressedRegionCopyable(uint32_t _offset, uint32_t _extent, uint32_t _logical, uint32_t _blockDim)
+@@ -9084,30 +9326,50 @@ namespace bgfx { namespace gl
+ 		}
+ 
+ 		const SwapChainGL* chain = isValid(m_fbh) ? m_frameBuffers[m_fbh.idx].m_swapChain : NULL;
+-		TextureHandle destination = BGFX_INVALID_HANDLE;
+-		EglGlFaultScope scope;
+-		scope.begin(m_glctx, "blit", m_eglFrameNum, _view, m_fbh.idx, chain, m_currentFbo, m_vao);
++		struct BlitResult
++		{
++			EglGlFaultScope& scope;
++			TextureGL& dst;
++			const BlitItem& item;
++			~BlitResult()
++			{
++				if (const uint32_t id = scope.finish(); 0 != id)
++				{
++					dst.m_eglContentFault = id;
++				}
++				else if (GL_TEXTURE_2D == dst.m_target && 1 == dst.m_numMips && 0 == item.m_dstMip
++				&& 0 == item.m_dstX && 0 == item.m_dstY && 0 == item.m_dstZ
++				&& item.m_width == dst.m_width && item.m_height == dst.m_height && 1 == item.m_depth)
++				{
++					dst.m_eglContentFault = 0;
++				}
++			}
++		};
+ #endif
+ 		if (m_blitSupported)
+ 		{
+-			while (_bs.hasItem(_view)
+-#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-				&& allowEglGlCall()
+-#endif
+-				)
++			while (_bs.hasItem(_view) )
+ 			{
+ 				const BlitItem& bi = _bs.advance();
+ 
+ 				const TextureGL& src = m_textures[bi.m_src.idx];
+ 				const TextureGL& dst = m_textures[bi.m_dst.idx];
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-				destination = TextureHandle{bi.m_dst.idx};
++				EglGlFaultScope scope;
++				scope.begin(m_glctx, "blit", m_eglFrameNum, _view, m_fbh.idx, chain, m_currentFbo, m_vao);
++				if (const uint32_t pending = scope.m_fault; 0 != pending)
++				{
++					scope.finish();
++					suppressEglFrameOutput(pending);
++					return;
++				}
++				BlitResult result{scope, m_textures[bi.m_dst.idx], bi};
+ 				if (0 != src.m_eglContentFault)
+ 				{
+ 					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-dependent-blit source=%u destination=%u frame=%u\n"
+ 						, src.m_eglContentFault, bi.m_src.idx, bi.m_dst.idx, m_eglFrameNum);
+ 					scope.m_fault = src.m_eglContentFault;
+-					break;
++					continue;
+ 				}
+ #endif
+ 
+@@ -9161,24 +9423,28 @@ namespace bgfx { namespace gl
+ 		}
+ 		else if (m_blitFboSupported)
+ 		{
+-			while (_bs.hasItem(_view)
+-#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-				&& allowEglGlCall()
+-#endif
+-				)
++			while (_bs.hasItem(_view) )
+ 			{
+ 				const BlitItem& bi = _bs.advance();
+ 
+ 				const TextureGL& src = m_textures[bi.m_src.idx];
+ 				const TextureGL& dst = m_textures[bi.m_dst.idx];
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-				destination = TextureHandle{bi.m_dst.idx};
++				EglGlFaultScope scope;
++				scope.begin(m_glctx, "blit", m_eglFrameNum, _view, m_fbh.idx, chain, m_currentFbo, m_vao);
++				if (const uint32_t pending = scope.m_fault; 0 != pending)
++				{
++					scope.finish();
++					suppressEglFrameOutput(pending);
++					return;
++				}
++				BlitResult result{scope, m_textures[bi.m_dst.idx], bi};
+ 				if (0 != src.m_eglContentFault)
+ 				{
+ 					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-dependent-blit source=%u destination=%u frame=%u\n"
+ 						, src.m_eglContentFault, bi.m_src.idx, bi.m_dst.idx, m_eglFrameNum);
+ 					scope.m_fault = src.m_eglContentFault;
+-					break;
++					continue;
+ 				}
+ #endif
+ 
+@@ -9238,16 +9504,7 @@ namespace bgfx { namespace gl
+ #endif
+ 			}
+ 		}
+-#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-		if (const uint32_t id = scope.finish(); 0 != id)
+-		{
+-			if (isValid(destination) )
+-			{
+-				m_textures[destination.idx].m_eglContentFault = id;
+-			}
+-			suppressEglFrameOutput(id);
+-		}
+-#endif
++
+ 	}
+ 
+ 	void RendererContextGL::submitUniformCache(UniformCacheState& _ucs, uint16_t _view)
+@@ -9264,21 +9521,23 @@ namespace bgfx { namespace gl
+ 	{
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+ 		m_eglFrameNum = _render->m_frameNum;
++		m_eglMainOutputFault = 0;
+ 		s_eglQueryContext = &m_glctx;
+ 		s_eglQueryFrame = m_eglFrameNum;
+-		m_eglFrameResourceFault = m_eglPreFrameFault;
+-		m_eglPreFrameFault = 0;
+-		if (0 == m_eglFrameResourceFault)
+ 		{
+ 			EglGlFaultScope entry;
+ 			entry.begin(m_glctx, "submit-entry", m_eglFrameNum, UINT16_MAX, UINT16_MAX, NULL, m_currentFbo, m_vao);
+ 			m_eglFrameResourceFault = entry.finish();
++			if (0 == m_eglFrameResourceFault)
++			{
++				m_eglFrameResourceFault = m_eglPendingAnnotationFault;
++			}
++			m_eglPendingAnnotationFault = 0;
+ 		}
+ 		for (uint32_t ii = 1; ii < m_numWindows; ++ii)
+ 		{
+ 			FrameBufferGL& fb = m_frameBuffers[m_windows[ii].idx];
+-			fb.m_eglFrameFailed = fb.m_eglFailureStreak >= kEglWindowFailureLimit
+-				|| fb.m_eglPresentFailures >= kEglWindowFailureLimit;
++			fb.m_eglFrameFailed = false;
+ 		}
+ 		if (0 != m_eglFrameResourceFault)
+ 		{
+@@ -9291,7 +9550,10 @@ namespace bgfx { namespace gl
+ 			renderDocTriggerCapture();
+ 		}
+ 
+-		restoreDefaultContext();
++		if (!restoreDefaultContext() )
++		{
++			return;
++		}
+ 
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+ 		EglGlFaultScope setup;
+@@ -9317,6 +9579,12 @@ namespace bgfx { namespace gl
+ #endif
+ 
+ 		updateResolution(_render->m_resolution);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++		if (m_glctx.m_contextLost)
++		{
++			return;
++		}
++#endif
+ 
+ 		int64_t timeBegin = bx::getHPCounter();
+ 		int64_t captureElapsed = 0;
+@@ -9405,7 +9673,7 @@ namespace bgfx { namespace gl
+ 			  _render
+ 			, m_gpuTimer
+ 			, s_viewName
+-			, m_timerQuerySupport
++			, m_timerQuerySupport || BX_ENABLED(BGFX_USE_EGL && BX_PLATFORM_LINUX)
+ 			);
+ 
+ 		if (m_occlusionQuerySupport)
+@@ -9448,7 +9716,7 @@ namespace bgfx { namespace gl
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+ 					finishEglView();
+ 					m_eglView = key.m_view;
+-					m_eglViewWritesShared = 0 != _render->m_numBlitItems;
++					m_eglViewWritesShared = false;
+ #endif
+ 					view = key.m_view;
+ 					currentProgram = BGFX_INVALID_HANDLE;
+@@ -9471,13 +9739,7 @@ namespace bgfx { namespace gl
+ 					if (isValid(target) )
+ 					{
+ 						const FrameBufferGL& frameBuffer = m_frameBuffers[target.idx];
+-						if (0 != frameBuffer.m_eglResourceFault)
+-						{
+-							suppressEglFrameOutput(frameBuffer.m_eglResourceFault);
+-							BGFX_GL_PROFILER_BEGIN(view, kColorView);
+-							break;
+-						}
+-						if (frameBuffer.m_eglFrameFailed)
++						if (0 != frameBuffer.m_eglResourceFault || frameBuffer.m_eglFrameFailed)
+ 						{
+ 							skipEglView = true;
+ 							BGFX_GL_PROFILER_BEGIN(view, kColorView);
+@@ -9512,6 +9774,22 @@ namespace bgfx { namespace gl
+ 						fbh = _render->m_view[view].m_fbh;
+ 						resolutionHeight = _render->m_resolution.height;
+ 						resolutionHeight = setFrameBuffer(fbh, resolutionHeight, discardFlags);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++						if (m_glctx.m_contextLost)
++						{
++							return;
++						}
++						if (isValid(fbh) && m_frameBuffers[fbh.idx].m_eglFrameFailed)
++						{
++							skipEglView = true;
++							BGFX_GL_PROFILER_BEGIN(view, kColorView);
++							if (!isCompute && 0 != (renderItem.draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY))
++							{
++								m_occlusionQuery.fail(_render, renderItem.draw.m_occlusionQuery);
++							}
++							continue;
++						}
++#endif
+ 					}
+ 
+ 					setViewType(view, "  ");
+@@ -9525,7 +9803,7 @@ namespace bgfx { namespace gl
+ 					bool profileGpuView = !eglWindowView;
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+ 					beginEglView(fbh);
+-					profileGpuView &= allowEglGlCall();
++					profileGpuView &= m_timerQuerySupport && allowEglGlCall();
+ #endif
+ 					profiler.begin(view, profileGpuView, BX_ENABLED(BGFX_USE_EGL && BX_PLATFORM_LINUX) );
+ 
+@@ -9596,6 +9874,17 @@ namespace bgfx { namespace gl
+ 				{
+ 					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-texture-dependent-output view=%u frame=%u\n"
+ 						, id, view, m_eglFrameNum);
++					m_eglLastBindings = &renderBind;
++					for (const Binding& bind : renderBind.m_bind)
++					{
++						m_eglViewWritesShared |= kInvalidHandle != bind.m_idx
++							&& (Binding::IndexBuffer == bind.m_type || Binding::VertexBuffer == bind.m_type)
++							&& Access::Read != Access::Enum(bind.m_access);
++					}
++					if (!isCompute && 0 != (renderItem.draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY))
++					{
++						m_occlusionQuery.fail(_render, renderItem.draw.m_occlusionQuery);
++					}
+ 					m_eglViewFault.m_fault = id;
+ 					continue;
+ 				}
+@@ -9776,8 +10065,7 @@ namespace bgfx { namespace gl
+ 				const bool hasOcclusionQuery = 0 != (draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY);
+ 				if (hasOcclusionQuery && eglWindowView)
+ 				{
+-					m_occlusionQuery.invalidate(draw.m_occlusionQuery);
+-					_render->m_occlusion[draw.m_occlusionQuery.idx] = INT32_MIN;
++					m_occlusionQuery.fail(_render, draw.m_occlusionQuery);
+ 				}
+ 
+ 				{
+@@ -10400,7 +10688,7 @@ namespace bgfx { namespace gl
+ 
+ 						const bool issueOcclusionQuery = hasOcclusionQuery && !eglWindowView
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-							&& allowEglGlCall()
++							&& m_occlusionQuerySupport && allowEglGlCall()
+ #endif
+ 							&& m_occlusionQuery.begin(_render, draw.m_occlusionQuery);
+ 
+@@ -10581,9 +10869,10 @@ namespace bgfx { namespace gl
+ 				FrameBufferGL& fb = m_frameBuffers[m_windows[ii].idx];
+ 				if (!fb.m_eglFrameFailed && fb.m_needPresent && 0 != fb.m_eglFailureStreak)
+ 				{
+-					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=resume-window window=%u frame=%u\n"
+-						, fb.m_eglLastWindowFault, m_windows[ii].idx, m_eglFrameNum);
++					bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=resume-window window=%u frame=%u window_generation=%u\n"
++						, fb.m_eglLastWindowFault, m_windows[ii].idx, m_eglFrameNum, fb.m_eglWindowGeneration);
+ 					notifyEglFault(OpenGLFaultAction::ResumeWindow, fb.m_eglLastWindowFault, m_windows[ii]);
++					finishEglGlFault(fb.m_eglLastWindowFault);
+ 					fb.m_eglFailureStreak = 0;
+ 					fb.m_eglLastWindowFault = 0;
+ 				}
+@@ -10642,14 +10931,17 @@ namespace bgfx { namespace gl
+ 
+ 		BGFX_GL_PROFILER_END();
+ 
+-		restoreDefaultContext();
++		if (!restoreDefaultContext() )
++		{
++			return;
++		}
+ #if BGFX_USE_EGL
+ 		if (0 == (_render->m_debug & BGFX_DEBUG_IFH) )
+ 		{
+ 			// The main MSAA FBO belongs to the main context, even when a window drew last.
+ 			bool captureReady = true;
+ #if BX_PLATFORM_LINUX
+-			captureReady = 0 == m_eglFrameResourceFault;
++			captureReady = 0 == m_eglFrameResourceFault && 0 == m_eglMainOutputFault;
+ 			if (captureReady)
+ 			{
+ 				EglGlFaultScope fault;
+@@ -10658,7 +10950,7 @@ namespace bgfx { namespace gl
+ 				blitMsaaFbo();
+ 				if (const uint32_t id = fault.finish(); 0 != id)
+ 				{
+-					suppressEglFrameOutput(id);
++					suppressEglMainOutput(id);
+ 					captureReady = false;
+ 				}
+ 			}
+@@ -10710,14 +11002,15 @@ namespace bgfx { namespace gl
+ 		perfStats.cpuTimeEnd    = timeEnd;
+ 		perfStats.cpuTimerFreq  = timerFreq;
+ 		const TimerQueryGL::Result& result = m_gpuTimer.m_result[BGFX_CONFIG_MAX_VIEWS];
+-		perfStats.gpuTimeBegin  = result.m_begin;
+-		perfStats.gpuTimeEnd    = result.m_end;
++		const bool hasGpuSample = !BX_ENABLED(BGFX_USE_EGL && BX_PLATFORM_LINUX) || UINT32_MAX != frameQueryIdx;
++		perfStats.gpuTimeBegin  = hasGpuSample ? result.m_begin : 0;
++		perfStats.gpuTimeEnd    = hasGpuSample ? result.m_end : 0;
+ 		perfStats.gpuTimerFreq  = 1000000000;
+ 		perfStats.numDraw       = statsKeyType[0];
+ 		perfStats.numCompute    = statsKeyType[1];
+ 		perfStats.numBlit       = _render->m_numBlitItems;
+ 		perfStats.maxGpuLatency = maxGpuLatency;
+-		perfStats.gpuFrameNum   = result.m_frameNum;
++		perfStats.gpuFrameNum   = hasGpuSample ? result.m_frameNum : 0;
+ 		bx::memCopy(perfStats.numPrims, statsNumPrimsRendered, sizeof(perfStats.numPrims) );
+ 		perfStats.gpuMemoryMax  = -INT64_MAX;
+ 		perfStats.gpuMemoryUsed = -INT64_MAX;
+diff --git a/src/renderer_gl.h b/src/renderer_gl.h
+index d415a2e71747..bec47fbfa010 100644
+--- a/src/renderer_gl.h
++++ b/src/renderer_gl.h
+@@ -1256,7 +1256,9 @@ namespace bgfx { namespace gl
+ 	bool allowEglGlCall();
+ 	bool prepareEglGlCall(const char* _file, uint16_t _line, const char* _call);
+ 	void checkEglGlCall(const char* _file, uint16_t _line, const char* _call);
+-	bool checkEglQueryCall(const char* _file, uint16_t _line, const char* _call);
++	enum class OptionalGlCall { Query, QueryAllocation, Annotation };
++	bool prepareEglOptionalGlCall(const char* _file, uint16_t _line);
++	bool checkEglOptionalGlCall(const char* _file, uint16_t _line, const char* _call, OptionalGlCall _kind);
+ #	define GL_CHECK(_call)                                                     \
+ 		BX_MACRO_BLOCK_BEGIN                                                  \
+ 			if (prepareEglGlCall(__FILE__, uint16_t(__LINE__), #_call) )                                             \
+@@ -1275,10 +1277,12 @@ namespace bgfx { namespace gl
+ #endif // BGFX_CONFIG_DEBUG
+ 
+ #if BGFX_USE_EGL && BX_PLATFORM_LINUX
+-#	define GL_QUERY_CHECK(_call) (_call, checkEglQueryCall(__FILE__, uint16_t(__LINE__), #_call))
++#	define GL_OPTIONAL_CHECK(_kind, _call) (prepareEglOptionalGlCall(__FILE__, uint16_t(__LINE__) ) \
++		&& (_call, checkEglOptionalGlCall(__FILE__, uint16_t(__LINE__), #_call, OptionalGlCall::_kind) ))
+ #else
+-#	define GL_QUERY_CHECK(_call) ([&]() { GL_CHECK(_call); return true; }())
++#	define GL_OPTIONAL_CHECK(_kind, _call) ([&]() { GL_CHECK(_call); return true; }())
+ #endif
++#define GL_QUERY_CHECK(_call) GL_OPTIONAL_CHECK(Query, _call)
+ 
+ #define GL_IMPORT_TYPEDEFS 1
+ #define GL_IMPORT(_optional, _proto, _func, _import) extern _proto _func
+@@ -1661,22 +1665,19 @@ namespace bgfx { namespace gl
+ 		{
+ 		}
+ 
+-		void create()
++		bool create()
+ 		{
+ 			for (uint32_t ii = 0; ii < BX_COUNTOF(m_query); ++ii)
+ 			{
+ 				Query& query = m_query[ii];
+-				query.m_ready = false;
+-				query.m_frameNum = 0;
+-				GL_CHECK(glGenQueries(1, &query.m_begin) );
+-				GL_CHECK(glGenQueries(1, &query.m_end) );
+-			}
+-
+-			for (uint32_t ii = 0; ii < BX_COUNTOF(m_result); ++ii)
+-			{
+-				Result& result = m_result[ii];
+-				result.reset();
++				if (!GL_OPTIONAL_CHECK(QueryAllocation, glGenQueries(1, &query.m_begin) )
++				||  !GL_OPTIONAL_CHECK(QueryAllocation, glGenQueries(1, &query.m_end) ) )
++				{
++					destroy();
++					return false;
++				}
+ 			}
++			return true;
+ 		}
+ 
+ 		void destroy()
+@@ -1684,19 +1685,32 @@ namespace bgfx { namespace gl
+ 			for (uint32_t ii = 0; ii < BX_COUNTOF(m_query); ++ii)
+ 			{
+ 				Query& query = m_query[ii];
+-				GL_CHECK(glDeleteQueries(1, &query.m_begin) );
+-				GL_CHECK(glDeleteQueries(1, &query.m_end) );
++				if (0 != query.m_begin)
++				{
++					GL_QUERY_CHECK(glDeleteQueries(1, &query.m_begin) );
++					query.m_begin = 0;
++				}
++				if (0 != query.m_end)
++				{
++					GL_QUERY_CHECK(glDeleteQueries(1, &query.m_end) );
++					query.m_end = 0;
++				}
+ 			}
+ 		}
+ 
+ 		uint32_t begin(uint32_t _resultIdx, uint32_t _frameNum)
+ 		{
++			Result& result = m_result[_resultIdx];
+ 			while (0 == m_control.reserve(1) )
+ 			{
+-				update();
++				const bool reclaimed = update();
++				if (BX_ENABLED(BGFX_USE_EGL && BX_PLATFORM_LINUX) && !reclaimed)
++				{
++					result.clearSample();
++					return UINT32_MAX;
++				}
+ 			}
+ 
+-			Result& result = m_result[_resultIdx];
+ 			++result.m_pending;
+ 
+ 			const uint32_t idx = m_control.m_current;
+@@ -1710,12 +1724,10 @@ namespace bgfx { namespace gl
+ 			if (!query.m_valid)
+ 			{
+ 				query.m_ready = true;
+-				result.m_begin = 0;
+-				result.m_end = 0;
+-				result.m_frameNum = 0;
+ 				while (update() )
+ 				{
+ 				}
++				result.clearSample();
+ 				return UINT32_MAX;
+ 			}
+ 			return idx;
+@@ -1727,14 +1739,25 @@ namespace bgfx { namespace gl
+ 			query.m_ready = true;
+ 
+ 			query.m_valid = GL_QUERY_CHECK(glQueryCounter(query.m_end, GL_TIMESTAMP) );
++			const bool valid = query.m_valid;
+ 
+ 			while (update() )
+ 			{
+ 			}
++			if (!valid)
++			{
++				m_result[query.m_resultIdx].clearSample();
++			}
+ 		}
+ 
+ 		bool update()
+ 		{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (!allowEglGlCall())
++			{
++				return false;
++			}
++#endif
+ 			if (0 != m_control.getNumUsed() )
+ 			{
+ 				Query& query = m_query[m_control.m_read];
+@@ -1745,8 +1768,15 @@ namespace bgfx { namespace gl
+ 				}
+ 
+ 				GLint available = GL_FALSE;
+-				query.m_valid = query.m_valid
++				const bool checked = query.m_valid
+ 					&& GL_QUERY_CHECK(glGetQueryObjectiv(query.m_end, GL_QUERY_RESULT_AVAILABLE, &available) );
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++				if (!allowEglGlCall())
++				{
++					return false;
++				}
++#endif
++				query.m_valid = checked;
+ 				if (query.m_valid && !available)
+ 				{
+ 					return false;
+@@ -1772,11 +1802,10 @@ namespace bgfx { namespace gl
+ 
+ 		struct Result
+ 		{
+-			void reset()
++			void clearSample()
+ 			{
+ 				m_begin    = 0;
+ 				m_end      = 0;
+-				m_pending  = 0;
+ 				m_frameNum = 0;
+ 			}
+ 
+@@ -1796,9 +1825,9 @@ namespace bgfx { namespace gl
+ 			bool     m_valid;
+ 		};
+ 
+-		Result m_result[BGFX_CONFIG_MAX_VIEWS+1];
++		Result m_result[BGFX_CONFIG_MAX_VIEWS+1] = {};
+ 
+-		Query m_query[BGFX_CONFIG_MAX_VIEWS*4];
++		Query m_query[BGFX_CONFIG_MAX_VIEWS*4] = {};
+ 		bx::RingBufferControl m_control;
+ 	};
+ 
+@@ -1809,7 +1838,7 @@ namespace bgfx { namespace gl
+ 		{
+ 		}
+ 
+-		void create();
++		bool create();
+ 		void destroy();
+ 		bool begin(Frame* _render, OcclusionQueryHandle _handle);
+ 		void end(Frame* _render);
+@@ -1817,14 +1846,20 @@ namespace bgfx { namespace gl
+ 		void invalidate(OcclusionQueryHandle _handle);
+ 		void fail(Frame* _render, OcclusionQueryHandle _handle);
+ 		bool m_unavailable[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++		uint64_t m_generation[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
++#endif
+ 
+ 		struct Query
+ 		{
+ 			GLuint m_id;
+ 			OcclusionQueryHandle m_handle;
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			uint64_t m_generation;
++#endif
+ 		};
+ 
+-		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES];
++		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
+ 		bx::RingBufferControl m_control;
+ 	};
+ 
+diff --git a/src/renderer_noop.cpp b/src/renderer_noop.cpp
+index 290babc0d645..f4b1e3f134fb 100644
+--- a/src/renderer_noop.cpp
++++ b/src/renderer_noop.cpp
+@@ -178,8 +178,9 @@ namespace bgfx { namespace noop
+ 		{
+ 		}
+ 
+-		void readTexture(TextureHandle /*_handle*/, void* /*_data*/, uint16_t /*_layer*/, uint8_t /*_mip*/) override
++		void readTexture(TextureHandle /*_handle*/, void* _data, uint16_t /*_layer*/, uint8_t /*_mip*/) override
+ 		{
++			notifyReadbackFailure(_data);
+ 		}
+ 
+ 		void resizeTexture(TextureHandle /*_handle*/, uint16_t /*_width*/, uint16_t /*_height*/, uint8_t /*_numMips*/, uint16_t /*_numLayers*/) override
+@@ -219,8 +220,9 @@ namespace bgfx { namespace noop
+ 		{
+ 		}
+ 
+-		void requestScreenShot(FrameBufferHandle /*_handle*/, const char* /*_filePath*/) override
++		void requestScreenShot(FrameBufferHandle _handle, const char* _filePath) override
+ 		{
++			notifyScreenshotFailure(_handle, _filePath);
+ 		}
+ 
+ 		void updateViewName(ViewId /*_id*/, const char* /*_name*/) override
+diff --git a/src/renderer_vk.cpp b/src/renderer_vk.cpp
+index 545969f85fe2..b186a54a5aa6 100644
+--- a/src/renderer_vk.cpp
++++ b/src/renderer_vk.cpp
+@@ -1852,6 +1852,8 @@ VK_IMPORT_INSTANCE
+ 					&& swapchainMaintenance1Features.swapchainMaintenance1
+ 					;
+ 
++				m_presentFenceSupported = m_swapchainMaintenance1Supported;
++
+ 				const bool indirectDrawSupport = true
+ 					&& m_deviceFeatures.multiDrawIndirect
+ 					&& m_deviceFeatures.drawIndirectFirstInstance
+@@ -2442,7 +2444,15 @@ VK_IMPORT_DEVICE
+ 
+ 		void shutdown()
+ 		{
+-			VK_CHECK(vkDeviceWaitIdle(m_device) );
++			m_shuttingDown = true;
++			if (VK_ERROR_DEVICE_LOST != m_cmd.m_result)
++			{
++				const VkResult result = vkDeviceWaitIdle(m_device);
++				if (VK_SUCCESS != result)
++				{
++					m_cmd.fail("vkDeviceWaitIdle", result);
++				}
++			}
+ 
+ 			if (m_timerQuerySupport)
+ 			{
+@@ -2493,6 +2503,7 @@ VK_IMPORT_DEVICE
+ 			}
+ 
+ 			m_backBuffer.destroy();
++			SwapChainVK::collectWindows(true);
+ 
+ 			m_cmd.shutdown();
+ 
+@@ -2544,14 +2555,15 @@ VK_IMPORT_DEVICE
+ 
+ 		bool isDeviceRemoved() override
+ 		{
+-			return false;
++			return VK_SUCCESS != m_cmd.m_result;
+ 		}
+ 
+ 		void flip() override
+ 		{
+ 			int64_t start = bx::getHPCounter();
++			SwapChainVK::collectWindows(false);
+ 
+-			for (uint16_t ii = 0; ii < m_numWindows; ++ii)
++			for (uint16_t ii = 0; ii < m_numWindows && !isDeviceRemoved(); ++ii)
+ 			{
+ 				FrameBufferVK& fb = isValid(m_windows[ii])
+ 					? m_frameBuffers[m_windows[ii].idx]
+@@ -2673,7 +2685,11 @@ VK_IMPORT_DEVICE
+ 
+ 			DeviceMemoryAllocationVK stagingMemory;
+ 			VkBuffer stagingBuffer;
+-			VK_CHECK(createReadbackBuffer(size, &stagingBuffer, &stagingMemory) );
++			if (VK_SUCCESS != checkReadback("createReadbackBuffer (texture)", createReadbackBuffer(size, &stagingBuffer, &stagingMemory) ) )
++			{
++				notifyReadbackFailure(_data);
++				return;
++			}
+ 
+ 			texture.m_readback.copyImageToBuffer(
+ 				  m_commandBuffer
+@@ -2684,9 +2700,18 @@ VK_IMPORT_DEVICE
+ 				, _mip
+ 				);
+ 
+-			kick(true);
++			if (!kick(true) )
++			{
++				release(stagingBuffer);
++				recycleMemory(stagingMemory);
++				notifyReadbackFailure(_data);
++				return;
++			}
+ 
+-			texture.m_readback.readback(stagingMemory.mem, stagingMemory.offset, _data, _mip);
++			if (VK_SUCCESS != checkReadback("readback (texture)", texture.m_readback.readback(stagingMemory.mem, stagingMemory.offset, _data, _mip) ) )
++			{
++				notifyReadbackFailure(_data);
++			}
+ 
+ 			vkDestroy(stagingBuffer);
+ 			recycleMemory(stagingMemory);
+@@ -2751,12 +2776,20 @@ VK_IMPORT_DEVICE
+ 				&&  m_frameBuffers[handle.idx].m_nwh == _nwh)
+ 				{
+ 					destroyFrameBuffer(handle);
++					if (isDeviceRemoved() )
++					{
++						return;
++					}
+ 				}
+ 			}
+ 
+ 			uint16_t denseIdx = m_numWindows++;
+ 			m_windows[denseIdx] = _handle;
+-			VK_CHECK(m_frameBuffers[_handle.idx].create(denseIdx, _nwh, _width, _height, _format, _depthFormat) );
++			const VkResult result = m_frameBuffers[_handle.idx].create(denseIdx, _nwh, _width, _height, _format, _depthFormat);
++			if (VK_SUCCESS != result)
++			{
++				BX_TRACE("Vulkan window framebuffer %u unavailable: %d: %s.", _handle.idx, result, getName(result) );
++			}
+ 		}
+ 
+ 		void destroyFrameBuffer(FrameBufferHandle _handle) override
+@@ -2816,6 +2849,7 @@ VK_IMPORT_DEVICE
+ 			if (!isSwapChainReadable(swapChain) )
+ 			{
+ 				BX_TRACE("Unable to capture screenshot %s.", _filePath);
++				notifyScreenshotFailure(_fbh, _filePath);
+ 				return;
+ 			}
+ 
+@@ -2839,11 +2873,23 @@ VK_IMPORT_DEVICE
+ 
+ 			DeviceMemoryAllocationVK stagingMemory;
+ 			VkBuffer stagingBuffer;
+-			VK_CHECK(createReadbackBuffer(size, &stagingBuffer, &stagingMemory) );
++			if (0 == size
++			||  VK_SUCCESS != checkReadback("createReadbackBuffer (screenshot)", createReadbackBuffer(size, &stagingBuffer, &stagingMemory) ) )
++			{
++				notifyScreenshotFailure(_fbh, _filePath);
++				return;
++			}
+ 
+-			readSwapChain(swapChain, stagingBuffer, stagingMemory, callback, _filePath);
++			if (readSwapChain(swapChain, stagingBuffer, stagingMemory, callback, _filePath) )
++			{
++				vkDestroy(stagingBuffer);
++			}
++			else
++			{
++				release(stagingBuffer);
++				notifyScreenshotFailure(_fbh, _filePath);
++			}
+ 
+-			vkDestroy(stagingBuffer);
+ 			recycleMemory(stagingMemory);
+ 		}
+ 
+@@ -3195,6 +3241,10 @@ VK_IMPORT_DEVICE
+ 				preReset();
+ 
+ 				m_backBuffer.update(m_commandBuffer, m_resolution);
++				if (isDeviceRemoved() )
++				{
++					return true;
++				}
+ 				// Update the resolution again here, as the actual width and height
+ 				// is now final (as it was potentially clamped by the Vulkan driver).
+ 				m_resolution.width = m_backBuffer.m_width;
+@@ -3214,6 +3264,10 @@ VK_IMPORT_DEVICE
+ 					fbResolution.width  = fb.m_width;
+ 					fbResolution.height = fb.m_height;
+ 					fb.update(m_commandBuffer, fbResolution);
++					if (isDeviceRemoved() )
++					{
++						return true;
++					}
+ 				}
+ 
+ 				postReset();
+@@ -4525,6 +4579,19 @@ VK_IMPORT_DEVICE
+ 				;
+ 		}
+ 
++		VkResult checkReadback(const char* _operation, VkResult _result)
++		{
++			if (VK_ERROR_DEVICE_LOST == _result)
++			{
++				m_cmd.fail(_operation, _result);
++			}
++			else if (VK_SUCCESS != _result)
++			{
++				BX_TRACE("Vulkan %s failed: %d: %s.", _operation, _result, getName(_result) );
++			}
++			return _result;
++		}
++
+ 		typedef void (*SwapChainReadFn)(void* _src, uint32_t _width, uint32_t _height, bgfx::TextureFormat::Enum _format, uint32_t _pitch, const void* _userData);
+ 
+ 		bool readSwapChain(const SwapChainVK& _swapChain, VkBuffer _buffer, DeviceMemoryAllocationVK _memory, SwapChainReadFn _func, const void* _userData = NULL)
+@@ -4545,10 +4612,17 @@ VK_IMPORT_DEVICE
+ 				readback.copyImageToBuffer(m_commandBuffer, _buffer, layout, VK_IMAGE_ASPECT_COLOR_BIT);
+ 
+ 				// stall for commandbuffer to finish
+-				kick(true);
++				if (!kick(true) )
++				{
++					return false;
++				}
+ 
+ 				uint8_t* src;
+-				VK_CHECK(vkMapMemory(m_device, _memory.mem, _memory.offset, _memory.size, 0, (void**)&src) );
++				const VkResult result = vkMapMemory(m_device, _memory.mem, _memory.offset, _memory.size, 0, (void**)&src);
++				if (VK_SUCCESS != checkReadback("vkMapMemory (screenshot)", result) )
++				{
++					return false;
++				}
+ 
+ 				_func(src, width, height, _swapChain.m_colorFormat, pitch, _userData);
+ 
+@@ -4779,11 +4853,16 @@ VK_IMPORT_DEVICE
+ 			}
+ 		}
+ 
+-		void kick(bool _finishAll = false)
++		bool kick(bool _finishAll = false)
+ 		{
+-			m_cmd.kick(_finishAll);
+-			VK_CHECK(m_cmd.alloc(&m_commandBuffer) );
++			m_commandBuffer = VK_NULL_HANDLE;
++			if (VK_SUCCESS != m_cmd.kick(_finishAll)
++			||  VK_SUCCESS != m_cmd.alloc(&m_commandBuffer) )
++			{
++				return false;
++			}
+ 			m_cmd.finish(_finishAll);
++			return true;
+ 		}
+ 
+ 		int32_t selectMemoryType(uint32_t _memoryTypeBits, uint32_t _propertyFlags, int32_t _startIndex = 0) const
+@@ -4851,6 +4930,7 @@ VK_IMPORT_DEVICE
+ 				}
+ 			}
+ 			while (result != VK_SUCCESS
++			   &&  result != VK_ERROR_DEVICE_LOST
+ 			   &&  searchIndex >= 0);
+ 
+ 			return result;
+@@ -4884,7 +4964,7 @@ VK_IMPORT_DEVICE
+ 
+ 			result = allocateMemory(&mr, _flags, _memory, _forcePrivateDeviceAllocation);
+ 
+-			if (VK_SUCCESS != result
++			if (VK_SUCCESS != result && VK_ERROR_DEVICE_LOST != result
+ 			&&  (_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) )
+ 			{
+ 				result = allocateMemory(&mr, _flags & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT, _memory, _forcePrivateDeviceAllocation);
+@@ -4893,6 +4973,8 @@ VK_IMPORT_DEVICE
+ 			if (VK_SUCCESS != result)
+ 			{
+ 				BX_TRACE("Create host buffer error: vkAllocateMemory failed %d: %s.", result, getName(result) );
++				vkDestroyBuffer(m_device, *_buffer, m_allocatorCb);
++				*_buffer = VK_NULL_HANDLE;
+ 				return result;
+ 			}
+ 
+@@ -4900,6 +4982,9 @@ VK_IMPORT_DEVICE
+ 			if (VK_SUCCESS != result)
+ 			{
+ 				BX_TRACE("Create host buffer error: vkBindBufferMemory failed %d: %s.", result, getName(result) );
++				vkDestroyBuffer(m_device, *_buffer, m_allocatorCb);
++				*_buffer = VK_NULL_HANDLE;
++				m_memoryLru.recycle(*_memory);
+ 				return result;
+ 			}
+ 
+@@ -4912,6 +4997,9 @@ VK_IMPORT_DEVICE
+ 				if (VK_SUCCESS != result)
+ 				{
+ 					BX_TRACE("Create host buffer error: vkMapMemory failed %d: %s.", result, getName(result) );
++					vkDestroyBuffer(m_device, *_buffer, m_allocatorCb);
++					*_buffer = VK_NULL_HANDLE;
++					m_memoryLru.recycle(*_memory);
+ 					return result;
+ 				}
+ 
+@@ -4999,6 +5087,8 @@ VK_IMPORT_DEVICE
+ 		bool m_borderColorSupport;
+ 		bool m_timerQuerySupport;
+ 		bool m_swapchainMaintenance1Supported = false;
++		bool m_presentFenceSupported = false;
++		stl::vector<SwapChainVK::RetiredWindow> m_retiredWindows;
+ 
+ 		FrameBufferVK m_backBuffer;
+ 
+@@ -5014,6 +5104,7 @@ VK_IMPORT_DEVICE
+ 		uint32_t        m_maxFrameLatency;
+ 		CommandQueueVK  m_cmd;
+ 		VkCommandBuffer m_commandBuffer;
++		bool m_shuttingDown = false;
+ 
+ 		VkDevice m_device;
+ 		VkDevice m_externalDevice;
+@@ -6417,7 +6508,10 @@ VK_DESTROY
+ 			}
+ 
+ 			setMemoryBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+-			s_renderVK->kick(true);
++			if (!s_renderVK->kick(true) )
++			{
++				return;
++			}
+ 
+ 			commandBuffer = s_renderVK->m_commandBuffer;
+ 
+@@ -6540,13 +6634,13 @@ VK_DESTROY
+ 			);
+ 	}
+ 
+-	void ReadbackVK::readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip) const
++	VkResult ReadbackVK::readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip) const
+ 	{
+ 		BGFX_PROFILER_SCOPE("ReadbackVK::readback", kColorResource);
+ 
+ 		if (m_image == VK_NULL_HANDLE)
+ 		{
+-			return;
++			return VK_ERROR_INITIALIZATION_FAILED;
+ 		}
+ 
+ 		const uint32_t mipHeight = bx::max(1, m_height >> _mip);
+@@ -6556,12 +6650,17 @@ VK_DESTROY
+ 		const uint32_t numRows = (mipHeight + blockInfo.blockHeight - 1) / blockInfo.blockHeight;
+ 
+ 		const uint8_t* src;
+-		VK_CHECK(vkMapMemory(s_renderVK->m_device, _memory, 0, VK_WHOLE_SIZE, 0, (void**)&src) );
++		const VkResult result = vkMapMemory(s_renderVK->m_device, _memory, 0, VK_WHOLE_SIZE, 0, (void**)&src);
++		if (VK_SUCCESS != result)
++		{
++			return result;
++		}
+ 		src += _offset;
+ 
+ 		bx::gather(_data, src, rowPitch, rowPitch, numRows);
+ 
+ 		vkUnmapMemory(s_renderVK->m_device, _memory);
++		return VK_SUCCESS;
+ 	}
+ 
+ 	VkResult TextureVK::create(VkCommandBuffer _commandBuffer, uint32_t _width, uint32_t _height, uint64_t _flags, VkFormat _format)
+@@ -7691,16 +7790,7 @@ VK_DESTROY
+ 		m_resolution = _resolution;
+ 
+ 		m_queue = s_renderVK->m_globalQueue;
+-
+-		result = createSurface();
+-
+-		if (VK_SUCCESS != result)
+-		{
+-			BX_TRACE("Create swap chain error: creating surface failed %d: %s.", result, getName(result) );
+-			goto error;
+-		}
+-
+-		errorState = ErrorState::SurfaceCreated;
++		m_compatibilityWaits = 0;
+ 
+ 		{
+ 			m_sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+@@ -7715,19 +7805,14 @@ VK_DESTROY
+ 				;
+ 			m_sci.oldSwapchain          = VK_NULL_HANDLE;
+ 
+-			for (uint32_t ii = 0; ii < BX_COUNTOF(m_backBufferColorImageView); ++ii)
++			errorState = ErrorState::SurfaceCreated;
++			result = createSurface();
++			if (VK_SUCCESS != result)
+ 			{
+-				m_backBufferColorImage[ii]     = VK_NULL_HANDLE;
+-				m_backBufferColorImageView[ii] = VK_NULL_HANDLE;
+-				m_backBufferFrameBuffer[ii]    = VK_NULL_HANDLE;
+-				m_backBufferFence[ii]          = VK_NULL_HANDLE;
+-				m_presentDoneSemaphore[ii]     = VK_NULL_HANDLE;
+-				m_renderDoneSemaphore[ii]      = VK_NULL_HANDLE;
++				goto error;
+ 			}
+ 
+-			m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
+-			m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+-
++			errorState = ErrorState::SwapChainCreated;
+ 			result = createSwapChain();
+ 
+ 			if (VK_SUCCESS != result)
+@@ -7737,7 +7822,7 @@ VK_DESTROY
+ 			}
+ 		}
+ 
+-		errorState = ErrorState::SwapChainCreated;
++		errorState = ErrorState::AttachmentsCreated;
+ 
+ 		{
+ 			result = createAttachments(_commandBuffer);
+@@ -7749,8 +7834,6 @@ VK_DESTROY
+ 			}
+ 		}
+ 
+-		errorState = ErrorState::AttachmentsCreated;
+-
+ 		{
+ 			result = createFrameBuffer();
+ 
+@@ -7765,9 +7848,16 @@ VK_DESTROY
+ 
+ 	error:
+ 		BX_TRACE("errorState %d", errorState);
++		if (VK_ERROR_DEVICE_LOST == result)
++		{
++			s_renderVK->m_cmd.fail("SwapChainVK::create", result);
++		}
++		m_needToRecreateSurface = true;
++		m_needToRecreateSwapchain = true;
+ 		switch (errorState)
+ 		{
+ 		case ErrorState::AttachmentsCreated:
++			releaseFrameBuffer();
+ 			releaseAttachments();
+ 			[[fallthrough]];
+ 
+@@ -7791,22 +7881,49 @@ VK_DESTROY
+ 
+ 	void SwapChainVK::destroy()
+ 	{
+-		if (VK_NULL_HANDLE != m_swapChain)
++		if (VK_NULL_HANDLE != m_surface)
+ 		{
++			if (!s_renderVK->m_shuttingDown && !s_renderVK->isDeviceRemoved() )
++			{
++				const VkResult result = vkDeviceWaitIdle(s_renderVK->m_device);
++				if (VK_SUCCESS != result)
++				{
++					s_renderVK->m_cmd.fail("vkDeviceWaitIdle", result);
++				}
++			}
+ 			releaseFrameBuffer();
+ 			releaseAttachments();
++			if (VK_NULL_HANDLE != m_swapChain)
++			{
++				m_oldSwapChain = m_swapChain;
++				m_swapChain = VK_NULL_HANDLE;
++			}
+ 			releaseSwapChain();
++			releaseOldSwapChain();
++			if (!collectRetired(true) )
++			{
++				// The framebuffer slot may be reused before this surface becomes safe to release.
++				s_renderVK->m_retiredWindows.emplace_back();
++				RetiredWindow& window = s_renderVK->m_retiredWindows.back();
++				window.surface = m_surface;
++				window.generations.swap(m_retired);
++				m_surface = VK_NULL_HANDLE;
++				BX_TRACE("Vulkan window retirement deferred window=%p.", m_nwh);
++			}
+ 			releaseSurface();
+ 
+ 			// can't delay-delete the surface, since there can only be one swapchain per surface
+ 			// new framebuffer with the same window would get an error at swapchain creation
+-			s_renderVK->kick(true);
++			if (!s_renderVK->m_shuttingDown)
++			{
++				s_renderVK->kick(true);
++			}
+ 		}
+ 
+ 		m_nwh = NULL;
+ 	}
+ 
+-	void SwapChainVK::update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution)
++	VkResult SwapChainVK::update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution)
+ 	{
+ 		BGFX_PROFILER_SCOPE("SwapChainVK::update", kColorFrame);
+ 
+@@ -7821,12 +7938,14 @@ VK_DESTROY
+ 
+ 		const bool recreateSurface = false
+ 			|| m_needToRecreateSurface
++			|| VK_NULL_HANDLE == m_surface
+ 			|| m_nwh != _nwh
+ 			|| (m_resolution.reset & recreateSurfaceMask) != (_resolution.reset & recreateSurfaceMask)
+ 			;
+ 
+ 		const bool recreateSwapchain = false
+ 			|| m_needToRecreateSwapchain
++			|| VK_NULL_HANDLE == m_swapChain
+ 			|| m_resolution.formatColor        != _resolution.formatColor
+ 			|| m_resolution.formatDepthStencil != _resolution.formatDepthStencil
+ 			|| m_resolution.width              != _resolution.width
+@@ -7843,72 +7962,126 @@ VK_DESTROY
+ 		m_nwh = _nwh;
+ 		m_resolution = _resolution;
+ 
+-		if (recreateAttachments)
++		if (!recreateAttachments)
+ 		{
+-			releaseFrameBuffer();
+-			releaseAttachments();
++			return VK_SUCCESS;
++		}
+ 
+-			if (recreateSwapchain)
++		m_needToRecreateSwapchain = true;
++		if (0 == _resolution.width || 0 == _resolution.height)
++		{
++			return VK_NOT_READY;
++		}
++		if (!collectRetired(false) )
++		{
++			return s_renderVK->m_cmd.m_result;
++		}
++		if (!recreateSurface && m_retired.size() >= kMaxBackBuffers)
++		{
++			// Coalesce this window's resizes while the presentation engine holds its old generations.
++			return VK_NOT_READY;
++		}
++		if (VK_NULL_HANDLE != m_swapChain
++		&& (!s_renderVK->m_presentFenceSupported || recreateSurface || m_needPresent) )
++		{
++			++m_compatibilityWaits;
++			if (1 == m_compatibilityWaits)
+ 			{
+-				m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
+-				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+-
+-				releaseSwapChain();
+-
+-				if (recreateSurface)
++				BX_TRACE("Vulkan swapchain compatibility path window=%p presentFence=%d recreateSurface=%d acquired=%d.",
++					m_nwh, s_renderVK->m_presentFenceSupported, recreateSurface, m_needPresent);
++			}
++			BX_TRACE("Vulkan swapchain compatibility wait #%u window=%p.", m_compatibilityWaits, m_nwh);
++			const VkResult result = vkDeviceWaitIdle(s_renderVK->m_device);
++			if (VK_SUCCESS != result)
++			{
++				if (VK_ERROR_DEVICE_LOST == result)
+ 				{
+-					m_sci.oldSwapchain = VK_NULL_HANDLE;
+-					releaseSurface();
+-					s_renderVK->kick(true);
+-					_commandBuffer = s_renderVK->m_commandBuffer;
+-
+-					VkResult result = createSurface();
+-					if (VK_SUCCESS != result)
+-					{
+-						BX_TRACE("Surface lost.");
+-						return;
+-					}
++					s_renderVK->m_cmd.fail("vkDeviceWaitIdle", result);
+ 				}
++				return result;
++			}
++		}
+ 
+-				VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
+-				VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &surfaceCapabilities);
+-
+-				// During window destruction min/maxImageExtent is populated by garbage/large values. But result is VK_SUCCESS.
+-				const uint32_t surfaceExtentSanityMax = g_caps.limits.maxTextureSize;
+-				const bool surfaceCapsSane = true
+-					&& surfaceCapabilities.maxImageExtent.width  <= surfaceExtentSanityMax
+-					&& surfaceCapabilities.maxImageExtent.height <= surfaceExtentSanityMax
+-					;
++		releaseFrameBuffer();
++		releaseAttachments();
++		VkResult result = VK_SUCCESS;
++		if (recreateSwapchain)
++		{
++			if (VK_NULL_HANDLE != m_swapChain)
++			{
++				m_oldSwapChain = m_swapChain;
++				m_swapChain = VK_NULL_HANDLE;
++			}
++			releaseSwapChain();
+ 
+-				const uint32_t width = bx::clamp<uint32_t>(
+-					  m_resolution.width
+-					, surfaceCapabilities.minImageExtent.width
+-					, surfaceCapabilities.maxImageExtent.width
+-					);
+-				const uint32_t height = bx::clamp<uint32_t>(
+-					  m_resolution.height
+-					, surfaceCapabilities.minImageExtent.height
+-					, surfaceCapabilities.maxImageExtent.height
+-					);
++			if (recreateSurface)
++			{
++				releaseOldSwapChain();
++				if (!collectRetired(true) )
++				{
++					return s_renderVK->isDeviceRemoved() ? s_renderVK->m_cmd.m_result : VK_NOT_READY;
++				}
++				releaseSurface();
++				if (!s_renderVK->kick(true) )
++				{
++					return s_renderVK->m_cmd.m_result;
++				}
++				_commandBuffer = s_renderVK->m_commandBuffer;
++				result = createSurface();
++			}
+ 
+-				// swapchain can't have size 0
+-				// on some platforms this happens when minimized
+-				if (width  == 0
+-				||  height == 0
+-				||  VK_SUCCESS != result
+-				||  !surfaceCapsSane)
++			if (VK_SUCCESS == result)
++			{
++				VkSurfaceCapabilitiesKHR capabilities = {};
++				result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &capabilities);
++				if (VK_SUCCESS == result
++				&& (0 == capabilities.currentExtent.width || 0 == capabilities.currentExtent.height
++				|| 0 == capabilities.maxImageExtent.width || 0 == capabilities.maxImageExtent.height
++				|| capabilities.maxImageExtent.width > g_caps.limits.maxTextureSize
++				|| capabilities.maxImageExtent.height > g_caps.limits.maxTextureSize) )
+ 				{
+-					m_sci.oldSwapchain = VK_NULL_HANDLE;
+-					s_renderVK->kick(true);
+-					return;
++					result = VK_NOT_READY;
+ 				}
++			}
+ 
+-				VK_CHECK(createSwapChain() );
++			if (VK_SUCCESS == result)
++			{
++				result = createSwapChain();
+ 			}
++		}
++
++		if (VK_SUCCESS == result)
++		{
++			result = createAttachments(_commandBuffer);
++		}
++		if (VK_SUCCESS == result)
++		{
++			result = createFrameBuffer();
++		}
++		if (VK_SUCCESS == result)
++		{
++			m_needToRecreateSwapchain = false;
++			return VK_SUCCESS;
++		}
+ 
+-			VK_CHECK(createAttachments(_commandBuffer) );
+-			VK_CHECK(createFrameBuffer() );
++		releaseFrameBuffer();
++		releaseAttachments();
++		if (VK_NULL_HANDLE != m_swapChain)
++		{
++			m_oldSwapChain = m_swapChain;
++			m_swapChain = VK_NULL_HANDLE;
+ 		}
++		releaseSwapChain();
++		m_needToRecreateSurface |= VK_ERROR_SURFACE_LOST_KHR == result;
++		if (VK_ERROR_DEVICE_LOST == result)
++		{
++			s_renderVK->m_cmd.fail("SwapChainVK::update", result);
++		}
++		else if (VK_NOT_READY != result)
++		{
++			BX_TRACE("Vulkan swapchain update failed: %d: %s.", result, getName(result) );
++		}
++		return result;
+ 	}
+ 
+ 	VkResult SwapChainVK::createSurface()
+@@ -8071,7 +8244,7 @@ VK_DESTROY
+ #	error "Figure out KHR surface..."
+ #endif // BX_PLATFORM_
+ 
+-		m_needToRecreateSurface = false;
++		m_needToRecreateSurface = VK_SUCCESS != result;
+ 
+ 		if (VK_SUCCESS != result)
+ 		{
+@@ -8089,7 +8262,8 @@ VK_DESTROY
+ 		||  !surfaceSupported)
+ 		{
+ 			BX_TRACE("Create surface error: Presentation to the given surface not supported.");
+-			return VK_ERROR_INITIALIZATION_FAILED;
++			m_needToRecreateSurface = true;
++			return VK_SUCCESS == result ? VK_ERROR_INITIALIZATION_FAILED : result;
+ 		}
+ 
+ 		return result;
+@@ -8110,13 +8284,6 @@ VK_DESTROY
+ 		const VkDevice device = s_renderVK->m_device;
+ 		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
+ 
+-		// Waiting for the device to be idle seems to get rid of VK_DEVICE_LOST
+-		// upon resizing the window quickly. See:
+-		//  - https://github.com/mpv-player/mpv/issues/8360
+-		//  - https://github.com/bkaradzic/bgfx/issues/3227
+-		result = vkDeviceWaitIdle(device);
+-		BX_WARN(VK_SUCCESS == result, "Create swapchain error: vkDeviceWaitIdle() failed: %d: %s", result, getName(result) );
+-
+ 		VkSurfaceCapabilitiesKHR surfaceCapabilities;
+ 		result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &surfaceCapabilities);
+ 
+@@ -8256,15 +8423,18 @@ VK_DESTROY
+ 			m_sci.pNext = &modesInfo;
+ 		}
+ 
++		m_sci.oldSwapchain = m_oldSwapChain;
+ 		result = vkCreateSwapchainKHR(device, &m_sci, allocatorCb, &m_swapChain);
++		// Once passed as oldSwapchain, the old generation is retired even on failure.
++		m_sci.oldSwapchain = VK_NULL_HANDLE;
++		m_sci.pNext = NULL;
++		releaseOldSwapChain();
+ 		if (VK_SUCCESS != result)
+ 		{
+ 			BX_TRACE("Create swapchain error: vkCreateSwapchainKHR failed %d: %s.", result, getName(result) );
+ 			return result;
+ 		}
+ 
+-		m_sci.oldSwapchain = m_swapChain;
+-
+ 		result = vkGetSwapchainImagesKHR(device, m_swapChain, &m_numSwapChainImages, NULL);
+ 		if (VK_SUCCESS != result)
+ 		{
+@@ -8350,8 +8520,12 @@ VK_DESTROY
+ 
+ 		for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
+ 		{
+-			if (VK_SUCCESS != vkCreateSemaphore(device, &sci, allocatorCb, &m_presentDoneSemaphore[ii])
+-			||  VK_SUCCESS != vkCreateSemaphore(device, &sci, allocatorCb, &m_renderDoneSemaphore[ii]) )
++			result = vkCreateSemaphore(device, &sci, allocatorCb, &m_presentDoneSemaphore[ii]);
++			if (VK_SUCCESS == result)
++			{
++				result = vkCreateSemaphore(device, &sci, allocatorCb, &m_renderDoneSemaphore[ii]);
++			}
++			if (VK_SUCCESS != result)
+ 			{
+ 				BX_TRACE("Create swapchain error: vkCreateSemaphore failed %d: %s.", result, getName(result) );
+ 				return result;
+@@ -8365,20 +8539,176 @@ VK_DESTROY
+ 		m_currentSemaphore = 0;
+ 
+ 		m_needPresent = false;
+-		m_needToRecreateSwapchain = false;
+ 
+ 		return result;
+ 	}
+ 
++	void SwapChainVK::releaseOldSwapChain()
++	{
++		for (const RetiredPresentation& old : m_retired)
++		{
++			if (old.swapchain == m_oldSwapChain)
++			{
++				m_oldSwapChain = VK_NULL_HANDLE; // The retirement record owns this handle.
++				return;
++			}
++		}
++		release(m_oldSwapChain);
++	}
++
++	bool SwapChainVK::collectRetired(bool _wait)
++	{
++		return collectGenerations(m_retired, m_oldSwapChain, _wait);
++	}
++
++	void SwapChainVK::collectWindows(bool _shutdown)
++	{
++		auto& windows = s_renderVK->m_retiredWindows;
++		for (size_t ii = 0; ii < windows.size(); )
++		{
++			RetiredWindow& window = windows[ii];
++			collectGenerations(window.generations, VK_NULL_HANDLE, _shutdown);
++			if (window.generations.empty())
++			{
++				release(window.surface);
++				windows.erase(windows.begin() + ii);
++			}
++			else if (_shutdown)
++			{
++				// A broken driver can delay final shutdown. Never destroy a live parent.
++				bx::sleep(10);
++			}
++			else
++			{
++				++ii;
++			}
++		}
++	}
++
++	bool SwapChainVK::collectGenerations(stl::vector<RetiredPresentation>& _generations, VkSwapchainKHR _kept, bool _wait)
++	{
++		for (size_t ii = 0; ii < _generations.size(); )
++		{
++			RetiredPresentation& old = _generations[ii];
++			if (old.swapchain == _kept)
++			{
++				++ii;
++				continue; // Still needed as oldSwapchain for the next create.
++			}
++			if (VK_ERROR_DEVICE_LOST != s_renderVK->m_cmd.m_result)
++			{
++				VkResult result = vkWaitForFences(s_renderVK->m_device, uint32_t(old.fences.size()),
++					&old.fences[0], VK_TRUE, _wait ? UINT64_MAX : 0);
++				if (_wait && VK_SUCCESS != result && VK_ERROR_DEVICE_LOST != result)
++				{
++					// Some drivers allocate temporary wait-set memory. Retry one fence at a time
++					// and accept a directly observed signal even if that host wait also failed.
++					const VkResult idle = vkDeviceWaitIdle(s_renderVK->m_device);
++					if (!old.reportedWaitFailure)
++					{
++						BX_TRACE("Vulkan retirement wait returned %s, compatibility idle returned %s, retrying individual fences.", getName(result), getName(idle) );
++						old.reportedWaitFailure = true;
++					}
++					if (VK_ERROR_DEVICE_LOST == idle)
++					{
++						result = idle;
++					}
++					else
++					{
++						for (VkFence fence : old.fences)
++						{
++							result = vkWaitForFences(s_renderVK->m_device, 1, &fence, VK_TRUE, UINT64_MAX);
++							if (VK_SUCCESS != result && VK_ERROR_DEVICE_LOST != result)
++							{
++								result = vkGetFenceStatus(s_renderVK->m_device, fence);
++							}
++							if (VK_SUCCESS != result)
++							{
++								break;
++							}
++						}
++					}
++				}
++				if (!_wait && VK_TIMEOUT == result)
++				{
++					++ii;
++					continue;
++				}
++				if (VK_SUCCESS != result)
++				{
++					if (VK_ERROR_DEVICE_LOST == result)
++					{
++						s_renderVK->m_cmd.fail("vkWaitForFences (retired presentation)", result);
++					}
++					else if (_wait)
++					{
++						return false;
++					}
++					else
++					{
++						++ii;
++						continue;
++					}
++				}
++			}
++			for (VkFence& fence : old.fences) vkDestroy(fence);
++			// WSI is finished. Defer GPU-owned handles through the normal command-slot fence.
++			for (VkSemaphore& semaphore : old.semaphores) release(semaphore);
++			release(old.swapchain);
++			_generations.erase(_generations.begin() + ii);
++		}
++		return true;
++	}
++
++	VkResult SwapChainVK::getPresentFence(VkFence& _fence)
++	{
++		// Present fences for one chain/queue signal in submission order.
++		if (!m_presentFences.empty())
++		{
++			VkFence fence = m_presentFences.front();
++			VkResult result = vkWaitForFences(s_renderVK->m_device, 1, &fence, VK_TRUE, 0);
++			if (VK_SUCCESS == result)
++			{
++				result = vkResetFences(s_renderVK->m_device, 1, &fence);
++				if (VK_SUCCESS == result)
++				{
++					m_presentFences.erase(m_presentFences.begin());
++					_fence = fence;
++				}
++				return result;
++			}
++			if (VK_TIMEOUT != result) return result;
++		}
++		VkFenceCreateInfo ci{};
++		ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++		return vkCreateFence(s_renderVK->m_device, &ci, s_renderVK->m_allocatorCb, &_fence);
++	}
++
+ 	void SwapChainVK::releaseSwapChain()
+ 	{
+ 		BGFX_PROFILER_SCOPE("SwapChainVK::releaseSwapChain", kColorFrame);
+ 
++		if (!m_presentFences.empty())
++		{
++			BX_ASSERT(VK_NULL_HANDLE != m_oldSwapChain, "Retiring unknown swapchain.");
++			m_retired.emplace_back();
++			RetiredPresentation& old = m_retired.back();
++			old.swapchain = m_oldSwapChain;
++			old.fences.swap(m_presentFences);
++			for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
++			{
++				old.semaphores[ii] = m_renderDoneSemaphore[ii];
++				m_renderDoneSemaphore[ii] = VK_NULL_HANDLE;
++			}
++			BX_TRACE("Vulkan swapchain retirement window=%p pending=%u.", m_nwh, uint32_t(m_retired.size()) );
++		}
++
+ 		for (uint32_t ii = 0; ii < BX_COUNTOF(m_backBufferColorImageView); ++ii)
+ 		{
+ 			release(m_backBufferColorImageView[ii]);
+ 
+ 			m_backBufferFence[ii] = VK_NULL_HANDLE;
++			m_backBufferColorImage[ii] = VK_NULL_HANDLE;
+ 		}
+ 
+ 		for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
+@@ -8388,6 +8718,11 @@ VK_DESTROY
+ 		}
+ 
+ 		release(m_swapChain);
++		m_numSwapChainImages = 0;
++		m_backBufferColorIdx = 0;
++		m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
++		m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
++		m_needPresent = false;
+ 	}
+ 
+ 	VkResult SwapChainVK::createAttachments(VkCommandBuffer _commandBuffer)
+@@ -8626,7 +8961,7 @@ VK_DESTROY
+ 		BGFX_PROFILER_SCOPE("SwapChainVK::acquire", kColorFrame);
+ 
+ 		if (VK_NULL_HANDLE == m_swapChain
+-		||  m_needToRecreateSwapchain)
++		|| (!m_needPresent && m_needToRecreateSwapchain) )
+ 		{
+ 			return false;
+ 		}
+@@ -8659,6 +8994,7 @@ VK_DESTROY
+ 				// compositor stopped serving; skip this swap chain for this frame instead
+ 				// of stalling all swap chains. The semaphore was not used, undo the rotation.
+ 				m_currentSemaphore = (m_currentSemaphore + kMaxBackBuffers - 1) % kMaxBackBuffers;
++				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+ 				return false;
+ 			}
+ 
+@@ -8672,18 +9008,25 @@ VK_DESTROY
+ 			case VK_SUCCESS:
+ 				break;
+ 
++			case VK_SUBOPTIMAL_KHR:
++				m_needToRecreateSwapchain = true;
++				break;
++
+ 			case VK_ERROR_SURFACE_LOST_KHR:
+ 				m_needToRecreateSurface = true;
+-				m_needToRecreateSwapchain = true;
+-				return false;
++				[[fallthrough]];
+ 
+ 			case VK_ERROR_OUT_OF_DATE_KHR:
+-			case VK_SUBOPTIMAL_KHR:
+ 				m_needToRecreateSwapchain = true;
++				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+ 				return false;
+ 
+ 			default:
+-				BX_ASSERT(VK_SUCCESS == result, "vkAcquireNextImageKHR(...); VK error 0x%x: %s", result, getName(result) );
++				if (VK_ERROR_DEVICE_LOST == result)
++				{
++					s_renderVK->m_cmd.fail("vkAcquireNextImageKHR", result);
++				}
++				m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+ 				return false;
+ 			}
+ 
+@@ -8691,13 +9034,18 @@ VK_DESTROY
+ 			{
+ 				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
+ 
+-				VK_CHECK(vkWaitForFences(
++				result = vkWaitForFences(
+ 					  device
+ 					, 1
+ 					, &m_backBufferFence[m_backBufferColorIdx]
+ 					, VK_TRUE
+ 					, UINT64_MAX
+-					) );
++					);
++				if (VK_SUCCESS != result)
++				{
++					s_renderVK->m_cmd.fail("vkWaitForFences (swapchain image)", result);
++					return false;
++				}
+ 			}
+ 
+ 			transitionImage(_commandBuffer);
+@@ -8716,6 +9064,7 @@ VK_DESTROY
+ 	void SwapChainVK::present()
+ 	{
+ 		BGFX_PROFILER_SCOPE("SwapChainVk::present", kColorFrame);
++		if (!collectRetired(false)) return;
+ 
+ 		if (VK_NULL_HANDLE != m_swapChain
+ 		&&  m_needPresent)
+@@ -8746,12 +9095,44 @@ VK_DESTROY
+ 				pi.pNext = &presentModeInfo;
+ 			}
+ 
++			VkFence presentFence = VK_NULL_HANDLE;
++			VkSwapchainPresentFenceInfoEXT fenceInfo{};
++			if (s_renderVK->m_presentFenceSupported)
++			{
++				const VkResult result = getPresentFence(presentFence);
++				if (VK_SUCCESS != result)
++				{
++					if (VK_ERROR_DEVICE_LOST == result) s_renderVK->m_cmd.fail("getPresentFence", result);
++					m_needToRecreateSwapchain = true;
++					m_needPresent = false;
++					return;
++				}
++				fenceInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
++				fenceInfo.pNext = pi.pNext;
++				fenceInfo.swapchainCount = 1;
++				fenceInfo.pFences = &presentFence;
++				pi.pNext = &fenceInfo;
++			}
++
+ 			VkResult result;
+ 			{
+ 				BGFX_PROFILER_SCOPE("vkQueuePresentHKR", kColorFrame);
+ 
+ 				result = vkQueuePresentKHR(m_queue, &pi);
+ 			}
++			if (VK_NULL_HANDLE != presentFence)
++			{
++				if (VK_ERROR_OUT_OF_HOST_MEMORY == result || VK_ERROR_OUT_OF_DEVICE_MEMORY == result || VK_ERROR_DEVICE_LOST == result)
++				{
++					// OOM did not enqueue any operations. A lost device will no longer submit.
++					vkDestroy(presentFence);
++				}
++				else
++				{
++					// OUT_OF_DATE and SURFACE_LOST still enqueue the semaphore wait and fence.
++					m_presentFences.push_back(presentFence);
++				}
++			}
+ 
+ 			if (result != VK_SUCCESS)
+ 			{
+@@ -8760,6 +9141,13 @@ VK_DESTROY
+ 
+ 			switch (result)
+ 			{
++			case VK_SUCCESS:
++				break;
++
++			case VK_ERROR_DEVICE_LOST:
++				s_renderVK->m_cmd.fail("vkQueuePresentKHR", result);
++				break;
++
+ 			case VK_ERROR_SURFACE_LOST_KHR:
+ 				m_needToRecreateSurface = true;
+ 				m_needToRecreateSwapchain = true;
+@@ -8771,7 +9159,8 @@ VK_DESTROY
+ 				break;
+ 
+ 			default:
+-				BX_ASSERT(VK_SUCCESS == result, "vkQueuePresentKHR(...); VK error 0x%x: %s", result, getName(result) );
++				// An unqueued present leaves an acquired image and its semaphore in this generation.
++				m_needToRecreateSwapchain = true;
+ 				break;
+ 			}
+ 
+@@ -8852,6 +9241,10 @@ VK_DESTROY
+ 			resolution.reset &= ~BGFX_RESET_MSAA_MASK;
+ 		}
+ 
++		m_denseIdx = _denseIdx;
++		m_nwh = _nwh;
++		m_width = _width;
++		m_height = _height;
+ 		result = m_swapChain.create(s_renderVK->m_commandBuffer, _nwh, resolution);
+ 
+ 		if (VK_SUCCESS != result)
+@@ -8866,8 +9259,6 @@ VK_DESTROY
+ 			return result;
+ 		}
+ 
+-		m_denseIdx = _denseIdx;
+-		m_nwh      = _nwh;
+ 		m_width    = m_swapChain.m_sci.imageExtent.width;
+ 		m_height   = m_swapChain.m_sci.imageExtent.height;
+ 		m_sampler  = m_swapChain.m_sampler;
+@@ -8972,7 +9363,13 @@ VK_DESTROY
+ 	{
+ 		BGFX_PROFILER_SCOPE("FrameBufferVK::update", kColorResource);
+ 
+-		m_swapChain.update(_commandBuffer, m_nwh, _resolution);
++		const VkResult result = m_swapChain.update(_commandBuffer, m_nwh, _resolution);
++		if (VK_SUCCESS != result)
++		{
++			m_needPresent = false;
++			m_currentFramebuffer = VK_NULL_HANDLE;
++			return;
++		}
+ 		VK_CHECK(s_renderVK->getRenderPass(m_swapChain, 0, &m_renderPass, &m_renderPassHashKey) );
+ 		// Don't believe the passed Resolution, as the Vulkan driver might have
+ 		// specified another resolution, which we had to obey.
+@@ -9052,7 +9449,7 @@ VK_DESTROY
+ 		// buffer is, so recreate here when the swap chain was flagged, e.g. with
+ 		// VK_SUBOPTIMAL_KHR after the window moved to another display.
+ 		if (this != &s_renderVK->m_backBuffer
+-		&&  VK_NULL_HANDLE != m_swapChain.m_swapChain
++		&&  !m_swapChain.m_needPresent
+ 		&& (m_swapChain.m_needToRecreateSwapchain || m_swapChain.m_needToRecreateSurface) )
+ 		{
+ 			update(_commandBuffer, m_swapChain.m_resolution);
+@@ -9061,9 +9458,9 @@ VK_DESTROY
+ 			_commandBuffer = s_renderVK->m_commandBuffer;
+ 		}
+ 
+-		const bool acquired = m_swapChain.acquire(_commandBuffer, _block);
++		const bool acquired = !s_renderVK->isDeviceRemoved() && m_swapChain.acquire(_commandBuffer, _block);
+ 		m_needPresent = m_swapChain.m_needPresent;
+-		m_currentFramebuffer = m_swapChain.m_backBufferFrameBuffer[m_swapChain.m_backBufferColorIdx];
++		m_currentFramebuffer = acquired ? m_swapChain.m_backBufferFrameBuffer[m_swapChain.m_backBufferColorIdx] : VK_NULL_HANDLE;
+ 
+ 		return acquired;
+ 	}
+@@ -9103,10 +9500,10 @@ VK_DESTROY
+ 
+ 		m_numSignalSemaphores = 0;
+ 		m_numWaitSemaphores   = 0;
++		m_numSwapChains       = 0;
+ 
+ 		m_activeCommandBuffer = VK_NULL_HANDLE;
+-		m_currentFence        = VK_NULL_HANDLE;
+-		m_completedFence      = VK_NULL_HANDLE;
++		m_result              = VK_SUCCESS;
+ 
+ 		m_submitted = 0;
+ 
+@@ -9186,6 +9583,7 @@ VK_DESTROY
+ 		for (uint32_t ii = 0, maxFrameLatency = s_renderVK->m_maxFrameLatency; ii < maxFrameLatency; ++ii)
+ 		{
+ 			vkDestroy(m_commandList[ii].m_fence);
++			m_commandList[ii].m_pending = false;
+ 			m_commandList[ii].m_commandBuffer = VK_NULL_HANDLE;
+ 			vkDestroy(m_commandList[ii].m_commandPool);
+ 		}
+@@ -9197,29 +9595,33 @@ VK_DESTROY
+ 
+ 		VkResult result = VK_SUCCESS;
+ 
++		if (VK_SUCCESS != m_result)
++		{
++			return m_result;
++		}
++
+ 		if (m_activeCommandBuffer == VK_NULL_HANDLE)
+ 		{
+ 			const VkDevice device = s_renderVK->m_device;
+ 			CommandList& commandList = m_commandList[m_currentFrameInFlight];
+ 
++			if (commandList.m_pending)
+ 			{
+ 				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
+ 
+ 				result = vkWaitForFences(device, 1, &commandList.m_fence, VK_TRUE, UINT64_MAX);
+-			}
+-
+-			if (VK_SUCCESS != result)
+-			{
+-				BX_TRACE("Allocate command buffer error: vkWaitForFences failed %d: %s.", result, getName(result) );
+-				return result;
++				if (VK_SUCCESS != result)
++				{
++					return fail("vkWaitForFences", result);
++				}
++				commandList.m_pending = false;
+ 			}
+ 
+ 			result = vkResetCommandPool(device, commandList.m_commandPool, 0);
+ 
+ 			if (VK_SUCCESS != result)
+ 			{
+-				BX_TRACE("Allocate command buffer error: vkResetCommandPool failed %d: %s.", result, getName(result) );
+-				return result;
++				return fail("vkResetCommandPool", result);
+ 			}
+ 
+ 			VkCommandBufferBeginInfo cbi;
+@@ -9232,12 +9634,10 @@ VK_DESTROY
+ 
+ 			if (VK_SUCCESS != result)
+ 			{
+-				BX_TRACE("Allocate command buffer error: vkBeginCommandBuffer failed %d: %s.", result, getName(result) );
+-				return result;
++				return fail("vkBeginCommandBuffer", result);
+ 			}
+ 
+ 			m_activeCommandBuffer = commandList.m_commandBuffer;
+-			m_currentFence = commandList.m_fence;
+ 		}
+ 
+ 		if (NULL != _outCommandBuffer)
+@@ -9274,16 +9674,33 @@ VK_DESTROY
+ 			m_numSignalSemaphores++;
+ 		}
+ 
+-		_swapChain.m_backBufferFence[_swapChain.m_backBufferColorIdx] = m_currentFence;
++		BX_ASSERT(m_numSwapChains < BX_COUNTOF(m_swapChains), "Too many swap chains in one submission.");
++		m_swapChains[m_numSwapChains++] = { &_swapChain, _swapChain.m_backBufferColorIdx };
++	}
++
++	VkResult CommandQueueVK::fail(const char* _operation, VkResult _result)
++	{
++		if (VK_SUCCESS == m_result || VK_ERROR_DEVICE_LOST == _result)
++		{
++			m_result = _result;
++			BX_TRACE("Vulkan queue retired: %s returned %d: %s.", _operation, _result, getName(_result) );
++		}
++		return m_result;
+ 	}
+ 
+-	void CommandQueueVK::kick(bool _wait)
++	VkResult CommandQueueVK::kick(bool _wait)
+ 	{
+ 		BGFX_PROFILER_SCOPE("CommandQueueVK::kick", kColorDraw);
+ 
++		if (VK_SUCCESS != m_result)
++		{
++			return m_result;
++		}
++
+ 		if (VK_NULL_HANDLE != m_activeCommandBuffer)
+ 		{
+ 			const VkDevice device = s_renderVK->m_device;
++			CommandList& commandList = m_commandList[m_currentFrameInFlight];
+ 
+ 			for (TextureHandle th : m_external)
+ 			{
+@@ -9296,12 +9713,17 @@ VK_DESTROY
+ 				, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+ 				);
+ 
+-			VK_CHECK(vkEndCommandBuffer(m_activeCommandBuffer) );
+-
+-			m_completedFence = m_currentFence;
+-			m_currentFence = VK_NULL_HANDLE;
++			VkResult result = vkEndCommandBuffer(m_activeCommandBuffer);
++			if (VK_SUCCESS != result)
++			{
++				return fail("vkEndCommandBuffer", result);
++			}
+ 
+-			VK_CHECK(vkResetFences(device, 1, &m_completedFence) );
++			result = vkResetFences(device, 1, &commandList.m_fence);
++			if (VK_SUCCESS != result)
++			{
++				return fail("vkResetFences", result);
++			}
+ 
+ 			VkSubmitInfo si;
+ 			si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+@@ -9314,27 +9736,48 @@ VK_DESTROY
+ 			si.signalSemaphoreCount  = m_numSignalSemaphores;
+ 			si.pSignalSemaphores     = &m_signalSemaphores[0];
+ 
+-			m_numWaitSemaphores   = 0;
+-			m_numSignalSemaphores = 0;
+-
+ 			{
+ 				BGFX_PROFILER_SCOPE("vkQueueSubmit", kColorDraw);
+ 
+-				VK_CHECK(vkQueueSubmit(m_queue, 1, &si, m_completedFence) );
++				result = vkQueueSubmit(m_queue, 1, &si, commandList.m_fence);
++				if (VK_ERROR_OUT_OF_HOST_MEMORY == result || VK_ERROR_OUT_OF_DEVICE_MEMORY == result)
++				{
++					// An allocation failure leaves the command buffer, semaphores, and fence unaffected.
++					BX_TRACE("vkQueueSubmit returned %d: %s. Retrying the same submission once.", result, getName(result) );
++					result = vkQueueSubmit(m_queue, 1, &si, commandList.m_fence);
++				}
++			}
++			if (VK_SUCCESS != result)
++			{
++				return fail("vkQueueSubmit", result);
+ 			}
+ 
++			commandList.m_pending = true;
++			for (uint32_t ii = 0; ii < m_numSwapChains; ++ii)
++			{
++				const SubmittedImage& image = m_swapChains[ii];
++				image.m_swapChain->m_backBufferFence[image.m_image] = commandList.m_fence;
++			}
++			m_numSwapChains       = 0;
++			m_numWaitSemaphores   = 0;
++			m_numSignalSemaphores = 0;
++			m_activeCommandBuffer = VK_NULL_HANDLE;
++			m_currentFrameInFlight = (m_currentFrameInFlight + 1) % s_renderVK->m_maxFrameLatency;
++			++m_submitted;
++
+ 			if (_wait)
+ 			{
+ 				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
+ 
+-				VK_CHECK(vkWaitForFences(device, 1, &m_completedFence, VK_TRUE, UINT64_MAX) );
++				result = vkWaitForFences(device, 1, &commandList.m_fence, VK_TRUE, UINT64_MAX);
++				if (VK_SUCCESS != result)
++				{
++					return fail("vkWaitForFences", result);
++				}
++				commandList.m_pending = false;
+ 			}
+-
+-			m_activeCommandBuffer = VK_NULL_HANDLE;
+-
+-			m_currentFrameInFlight = (m_currentFrameInFlight + 1) % s_renderVK->m_maxFrameLatency;
+-			m_submitted++;
+ 		}
++		return VK_SUCCESS;
+ 	}
+ 
+ 	void CommandQueueVK::finish(bool _finishAll)
+@@ -9590,7 +10033,7 @@ VK_DESTROY
+ 
+ 	void RendererContextVK::submit(Frame* _render, const ClearQuad& /*_clearQuad*/, const MipGen& /*_mipGen*/, TextVideoMemBlitter& _textVideoMemBlitter)
+ 	{
+-		if (updateResolution(_render->m_resolution) )
++		if (isDeviceRemoved() || updateResolution(_render->m_resolution) || isDeviceRemoved() )
+ 		{
+ 			return;
+ 		}
+@@ -9733,6 +10176,10 @@ VK_DESTROY
+ 			);
+ 
+ 		m_occlusionQuery.flush(_render);
++		if (isDeviceRemoved() )
++		{
++			return;
++		}
+ 
+ 		if (0 == (_render->m_debug&BGFX_DEBUG_IFH) )
+ 		{
+@@ -9772,6 +10219,10 @@ VK_DESTROY
+ 
+ 						fbh = _render->m_view[view].m_fbh;
+ 						setFrameBuffer(fbh);
++						if (isDeviceRemoved() )
++						{
++							return;
++						}
+ 					}
+ 				}
+ 
+@@ -10624,6 +11075,10 @@ VK_DESTROY
+ 			{
+ 				captureElapsed = -bx::getHPCounter();
+ 				capture();
++				if (isDeviceRemoved() )
++				{
++					return;
++				}
+ 				captureElapsed += bx::getHPCounter();
+ 
+ 				profiler.end();
+diff --git a/src/renderer_vk.h b/src/renderer_vk.h
+index 65014d4192f2..4b83a0b884d5 100644
+--- a/src/renderer_vk.h
++++ b/src/renderer_vk.h
+@@ -175,6 +175,7 @@
+ 			VK_IMPORT_DEVICE_FUNC(false, vkQueueWaitIdle);                            \
+ 			VK_IMPORT_DEVICE_FUNC(false, vkDeviceWaitIdle);                           \
+ 			VK_IMPORT_DEVICE_FUNC(false, vkWaitForFences);                            \
++			VK_IMPORT_DEVICE_FUNC(false, vkGetFenceStatus);                           \
+ 			VK_IMPORT_DEVICE_FUNC(false, vkBeginCommandBuffer);                       \
+ 			VK_IMPORT_DEVICE_FUNC(false, vkEndCommandBuffer);                         \
+ 			VK_IMPORT_DEVICE_FUNC(false, vkCmdPipelineBarrier);                       \
+@@ -683,7 +684,7 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 		void destroy();
+ 		uint32_t pitch(uint8_t _mip = 0) const;
+ 		void copyImageToBuffer(VkCommandBuffer _commandBuffer, VkBuffer _buffer, VkImageLayout _layout, VkImageAspectFlags _aspect, uint16_t _layer = 0, uint8_t _mip = 0) const;
+-		void readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip = 0) const;
++		VkResult readback(VkDeviceMemory _memory, VkDeviceSize _offset, void* _data, uint8_t _mip = 0) const;
+ 
+ 		VkImage  m_image;
+ 		uint32_t m_width;
+@@ -767,11 +768,24 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 	struct SwapChainVK
+ 	{
+ 		SwapChainVK()
+-			: m_nwh(NULL)
++			: m_sci{}
++			, m_nwh(NULL)
++			, m_surface(VK_NULL_HANDLE)
+ 			, m_swapChain(VK_NULL_HANDLE)
++			, m_oldSwapChain(VK_NULL_HANDLE)
++			, m_numSwapChainImages(0)
++			, m_backBufferColorImage{}
++			, m_backBufferColorImageView{}
++			, m_backBufferFrameBuffer{}
++			, m_backBufferFence{}
++			, m_backBufferColorIdx(0)
++			, m_presentDoneSemaphore{}
++			, m_renderDoneSemaphore{}
+ 			, m_lastImageRenderedSemaphore(VK_NULL_HANDLE)
+ 			, m_lastImageAcquiredSemaphore(VK_NULL_HANDLE)
+ 			, m_needPresent(false)
++			, m_needToRecreateSwapchain(false)
++			, m_needToRecreateSurface(false)
+ 			, m_backBufferDepthStencilImageView(VK_NULL_HANDLE)
+ 			, m_backBufferColorMsaaImageView(VK_NULL_HANDLE)
+ 		{
+@@ -781,7 +795,7 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 
+ 		void destroy();
+ 
+-		void update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution);
++		VkResult update(VkCommandBuffer _commandBuffer, void* _nwh, const Resolution& _resolution);
+ 
+ 		VkResult createSurface();
+ 		VkResult createSwapChain();
+@@ -790,6 +804,27 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 
+ 		void releaseSurface();
+ 		void releaseSwapChain();
++		void releaseOldSwapChain();
++		bool collectRetired(bool _wait);
++		VkResult getPresentFence(VkFence& _fence);
++
++		struct RetiredPresentation
++		{
++			VkSwapchainKHR swapchain;
++			VkSemaphore semaphores[kMaxBackBuffers];
++			stl::vector<VkFence> fences;
++			bool reportedWaitFailure = false;
++		};
++		struct RetiredWindow
++		{
++			VkSurfaceKHR surface;
++			stl::vector<RetiredPresentation> generations;
++		};
++		static bool collectGenerations(stl::vector<RetiredPresentation>& _generations, VkSwapchainKHR _kept, bool _wait);
++		static void collectWindows(bool _shutdown);
++		stl::vector<VkFence> m_presentFences;
++		stl::vector<RetiredPresentation> m_retired;
++		uint32_t m_compatibilityWaits = 0;
+ 		void releaseAttachments();
+ 		void releaseFrameBuffer();
+ 
+@@ -817,6 +852,7 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 
+ 		VkSurfaceKHR   m_surface;
+ 		VkSwapchainKHR m_swapChain;
++		VkSwapchainKHR m_oldSwapChain;
+ 		uint32_t       m_numSwapChainImages;
+ 		VkImageLayout  m_backBufferColorImageLayout[kMaxBackBuffers];
+ 		VkImage        m_backBufferColorImage[kMaxBackBuffers];
+@@ -915,7 +951,8 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 		VkResult alloc(VkCommandBuffer* _outCommandBuffer);
+ 		void addWaitSemaphore(VkSemaphore _semaphore, VkPipelineStageFlags _waitStage);
+ 		void addSwapChain(SwapChainVK& _swapChain);
+-		void kick(bool _wait = false);
++		VkResult kick(bool _wait = false);
++		VkResult fail(const char* _operation, VkResult _result);
+ 		void finish(bool _finishAll = false);
+ 
+ 		void release(uint64_t _handle, VkObjectType _type);
+@@ -933,8 +970,7 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 
+ 		VkCommandBuffer m_activeCommandBuffer;
+ 
+-		VkFence m_currentFence;
+-		VkFence m_completedFence;
++		VkResult m_result = VK_SUCCESS;
+ 
+ 		uint64_t m_submitted;
+ 
+@@ -943,6 +979,7 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 			VkCommandPool m_commandPool = VK_NULL_HANDLE;
+ 			VkCommandBuffer m_commandBuffer = VK_NULL_HANDLE;
+ 			VkFence m_fence = VK_NULL_HANDLE;
++			bool m_pending = false;
+ 		};
+ 
+ 		CommandList m_commandList[BGFX_CONFIG_MAX_FRAME_LATENCY];
+@@ -952,6 +989,13 @@ VK_DESTROY_FUNC(DescriptorSet);
+ 		VkPipelineStageFlags m_waitSemaphoreStages[BGFX_CONFIG_MAX_FRAME_BUFFERS];
+ 		uint32_t             m_numSignalSemaphores;
+ 		VkSemaphore          m_signalSemaphores[BGFX_CONFIG_MAX_FRAME_BUFFERS];
++		uint32_t             m_numSwapChains = 0;
++		struct SubmittedImage
++		{
++			SwapChainVK* m_swapChain;
++			uint32_t m_image;
++		};
++		SubmittedImage m_swapChains[BGFX_CONFIG_MAX_FRAME_BUFFERS];
+ 
+ 		struct Resource
+ 		{
+-- 
+2.52.0.windows.1
+

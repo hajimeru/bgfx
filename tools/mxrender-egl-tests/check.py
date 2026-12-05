@@ -33,6 +33,8 @@ for case in cases:
         env.pop("MXR_EGL_TEST_FAULT", None)
         if case != "fault-control":
             env["MXR_EGL_TEST_FAULT"] = case.split("-")[1]
+        if case == "fault-label-pending":
+            env["MXR_EGL_TEST_FAULT"] = "labelpending"
         if case.endswith("-repeat"):
             env["MXR_EGL_TEST_REPEAT"] = "1"
         if case.endswith("-strict"):
@@ -77,6 +79,11 @@ for case in cases:
             assert "EGL GL fault" in log and "action=reject-initialization" in log
             print(f"PASS {case}")
             continue
+        if case in ("fault-timeralloc-strict", "fault-occalloc-strict"):
+            assert result.returncode != 0 and "CHECK main" not in log
+            assert re.search(r"BGFX FATAL .*glGenQueries.*GL_INVALID_OPERATION", log)
+            print(f"PASS {case}")
+            continue
         assert "CHECK main" in log, "failed to initialize OpenGL/EGL"
         data = log.split("CHECK main", 1)[1]
         if case.endswith("-strict"):
@@ -96,7 +103,36 @@ for case in cases:
         if case.startswith("fault-"):
             a, b = re.search(r"FAULT windows A=(\d+) B=(\d+)", data).groups()
             first_frame = set(re.findall(r"FAULT present frame=1 window=(\d+)", data))
-            if case in ("fault-control", "fault-query", "fault-timer", "fault-post"):
+            if case == "fault-label-pending":
+                assert "FAULT injected operation=labelpending" in data
+                fault = re.search(r"EGL GL fault #(\d+) error=0x502 .*origin=pending phase=resource-annotation", data)
+                assert fault and f"EGL GL fault #{fault[1]} action=skip-frame" in data
+                assert "operation=glObjectLabel" not in data and "action=drop-annotation" not in data
+                assert not first_frame and last_present[a] == 4 and last_present[b] == 4
+            elif case in ("fault-timerpool", "fault-occpool", "fault-timeralloc", "fault-occalloc", "fault-marker", "fault-label"):
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                if case.endswith("pool"):
+                    last = 520 if case == "fault-timerpool" else 260
+                    assert last_present[a] >= last and last_present[b] >= last
+                    assert "CHECK blocking query read while unavailable" not in data
+                    assert "CHECK reused unavailable query" not in data
+                    if case == "fault-timerpool":
+                        assert "CHECK CPU frame and view timing" in data and "CHECK GPU timing resumed" in data
+                    else:
+                        assert "CHECK both conditional draws" in data and "CHECK occlusion resumed" in data
+                elif case.endswith("alloc"):
+                    assert "CHECK partial query allocation cleaned up" in data
+                    assert "operation=glGenQueries" in log and "action=disable-query-pool" in log
+                    if case == "fault-timeralloc":
+                        assert "CHECK CPU frame and view timing" in data
+                else:
+                    call = "glInsertEventMarker" if case == "fault-marker" else "glObjectLabel"
+                    assert f"FAULT injected operation={case.split('-')[1]}" in data
+                    assert re.search(rf"operation={call}.*origin=call", data)
+                    assert "action=drop-annotation" in data
+            elif case in ("fault-control", "fault-query", "fault-timer", "fault-post"):
                 assert a in first_frame and b in first_frame
                 assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
                 if case != "fault-control":
@@ -123,14 +159,26 @@ for case in cases:
                 assert a in first_frame and b in first_frame
                 assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
                 assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+            elif case in ("fault-main", "fault-resolve"):
+                assert "FAULT injected" in data and "action=skip-main-output" in data
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                assert not (directory / "fault-main-target.tga").exists()
+            elif case in ("fault-copy", "fault-pre"):
+                assert f"FAULT injected operation={case.split('-')[1]}" in data
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                if case == "fault-pre":
+                    assert "action=discard-readback" in data
             elif case == "fault-rtt":
                 assert "FAULT injected operation=rtt" in data
                 assert "action=skip-dependent-blit" in data
-                assert not re.search(r"FAULT present frame=[12] window=", data)
+                assert all(f"FAULT present frame={n} window={b}" in data for n in range(1, 5))
                 assert re.search(rf"FAULT present frame=[34] window={a}", data)
                 assert re.search(rf"FAULT present frame=[34] window={b}", data)
                 assert not (directory / "fault-a.tga").exists()
-                assert not (directory / "fault-b.tga").exists()
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
             elif case == "fault-shotlost":
                 assert "FAULT injected operation=shotlost" in data
                 assert "phase=screenshot-make-current action=retire-device" in data
@@ -145,11 +193,29 @@ for case in cases:
                 assert not (directory / "fault-a.tga").exists()
                 assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
                 assert a in first_frame and b in first_frame
-            elif case == "fault-present":
+            elif case == "fault-viewbind":
+                assert "FAULT injected operation=viewbind" in data and "operation=eglMakeCurrent" in data
+                assert a not in first_frame and b in first_frame
+                assert f"FAULT present frame=2 window={a}" in data
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+            elif case in ("fault-interval", "fault-interval-resize"):
+                assert "FAULT injected operation=interval" in data and "eglSwapInterval" in data
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
+            elif case in ("fault-present", "fault-present-repeat"):
                 assert "FAULT injected operation=present" in data
                 assert "action=skip-present" in data and "action=resume-present" in data
-                assert a not in first_frame and b in first_frame
-                assert re.search(rf"FAULT present frame=[2-4] window={a}", data)
+                if case.endswith("-repeat"):
+                    assert data.count("FAULT injected operation=present") == 5
+                    for frame in range(1, 6):
+                        assert f"FAULT present frame={frame} window={a}" not in data
+                        assert f"FAULT present frame={frame} window={b}" in data
+                    assert f"FAULT present frame=6 window={a}" in data
+                    assert tga_center(directory / "repeat-a-six.tga") == (48, 192, 64)
+                    assert "pause-window" not in data
+                else:
+                    assert a not in first_frame and b in first_frame
+                    assert re.search(rf"FAULT present frame=[2-4] window={a}", data)
             else:
                 assert "FAULT injected" in data
                 assert "EGL GL fault" in data
@@ -159,9 +225,13 @@ for case in cases:
                 if case.startswith(("fault-bind", "fault-draw")):
                     assert a not in first_frame
                     if case.endswith("-repeat"):
-                        assert data.count("FAULT injected") == 3
-                        assert "action=pause-window-until-recreated" in data
-                        assert not re.search(rf"FAULT present frame=[2-4] window={a}", data)
+                        assert tga_center(directory / "repeat-a-six.tga") == (48, 192, 64)
+                        assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+                        assert all(tga_center(directory / f"repeat-b-{n}.tga") == (224, 64, 15 + n) for n in range(2, 7))
+                        assert data.count("FAULT injected") == 5
+                        assert not re.search(rf"FAULT present frame=[1-5] window={a}", data)
+                        assert f"FAULT present frame=6 window={a}" in data
+                        assert all(f"FAULT present frame={n} window={b}" in data for n in range(1, 7))
                     else:
                         assert re.search(rf"FAULT present frame=[2-4] window={a}", data)
                 if case == "fault-pre":
@@ -193,7 +263,11 @@ for case in cases:
             assert tga_center(directory / "msaa-main-shot.tga") == reference
             assert tga_center(directory / "msaa-window-shot.tga") == (224, 64, 16)
         print(f"PASS {case}")
-    except (AssertionError, OSError, TypeError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        (directory / "probe.log").write_bytes(error.stdout or b"")
+        print(f"FAIL {case}: {error}")
+        failures += 1
+    except (AssertionError, OSError, TypeError) as error:
         print(f"FAIL {case}: {error}")
         failures += 1
 

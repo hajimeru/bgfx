@@ -12,6 +12,7 @@ static void* (*real_dlsym)(void*, const char*);
 static PFNEGLCREATEWINDOWSURFACEPROC create_window_surface;
 static PFNEGLSWAPBUFFERSPROC swap_buffers;
 static PFNEGLMAKECURRENTPROC make_current;
+static PFNEGLSWAPINTERVALPROC swap_interval;
 static PFNEGLGETERRORPROC egl_error;
 static PFNGLGENVERTEXARRAYSPROC gen_vertex_arrays;
 static EGLint simulated_egl_error;
@@ -25,6 +26,12 @@ static PFNGLGENFRAMEBUFFERSPROC gen_framebuffers;
 static PFNGLDELETEFRAMEBUFFERSPROC delete_framebuffers;
 static PFNGLQUERYCOUNTERPROC query_counter;
 static PFNGLBEGINQUERYPROC begin_query;
+static PFNGLGENQUERIESPROC gen_queries;
+static PFNGLDELETEQUERIESPROC delete_queries;
+static PFNGLGETQUERYOBJECTIVPROC get_query;
+static PFNGLGETSTRINGIPROC get_string_indexed;
+static PFNGLINSERTEVENTMARKEREXTPROC insert_marker;
+static PFNGLOBJECTLABELPROC object_label;
 static PFNGLDISPATCHCOMPUTEPROC dispatch_compute;
 static PFNGLCOPYIMAGESUBDATAPROC copy_image;
 static int inject(const char* operation, int window_required);
@@ -41,7 +48,11 @@ void mxrEglTestFrame(uintptr_t window, int frame)
     target_window = window;
     armed_frame = frame;
     matching_bindings = 0;
-    if (frame == 1) inject("pending", 0);
+    if (frame == 1)
+    {
+        inject("pending", 0);
+        inject("labelpending", 0);
+    }
 }
 
 static uintptr_t window_for(EGLSurface surface)
@@ -57,7 +68,8 @@ static int inject(const char* operation, int window_required)
     if (armed_frame <= 0 || !selected || strcmp(selected, operation)) return 0;
     if (window_required && target_window != window_for(eglGetCurrentSurface(EGL_DRAW))) return 0;
     if (previous_failure && !getenv("MXR_EGL_TEST_REPEAT")) return 0;
-    if (previous_failure == armed_frame) return 0;
+    const char* repeat_frames = getenv("MXR_EGL_TEST_REPEAT_FRAMES");
+    if (previous_failure == armed_frame || armed_frame > (repeat_frames ? atoi(repeat_frames) : 5)) return 0;
     previous_failure = armed_frame;
     // An unknown framebuffer name generates GL_INVALID_OPERATION in core GL.
     // The failed bind leaves the previous state intact. BGFX owns glGetError().
@@ -82,14 +94,15 @@ static EGLSurface tracked_surface(EGLDisplay display, EGLConfig config, EGLNativ
 static EGLBoolean tracked_swap(EGLDisplay display, EGLSurface surface)
 {
     const char* operation = getenv("MXR_EGL_TEST_FAULT");
-    if (armed_frame == 1 && operation && window_for(surface) == target_window)
+    const int repeated_present = getenv("MXR_EGL_TEST_REPEAT") && armed_frame > 0 && armed_frame <= 5;
+    if ((armed_frame == 1 || repeated_present) && operation && window_for(surface) == target_window)
     {
         if (!strcmp(operation, "present"))
         {
             fprintf(stderr, "FAULT injected operation=present frame=%d window=%lu\n", armed_frame, (unsigned long)target_window);
             return swap_buffers(EGL_NO_DISPLAY, surface);
         }
-        if (!strcmp(operation, "lost"))
+        if (armed_frame == 1 && !strcmp(operation, "lost"))
         {
             simulated_egl_error = EGL_CONTEXT_LOST;
             fprintf(stderr, "FAULT injected operation=lost frame=%d window=%lu\n", armed_frame, (unsigned long)target_window);
@@ -105,14 +118,28 @@ static EGLBoolean tracked_make_current(EGLDisplay display, EGLSurface draw, EGLS
 {
     const char* operation = getenv("MXR_EGL_TEST_FAULT");
     if (armed_frame == 1 && operation && window_for(draw) == target_window
-        && (!strcmp(operation, "shotbind") || !strcmp(operation, "shotlost"))
-        && ++matching_bindings == 2)
+        && (!strcmp(operation, "shotbind") || !strcmp(operation, "shotlost") || !strcmp(operation, "viewbind"))
+        && ++matching_bindings == (!strcmp(operation, "viewbind") ? 1u : 2u))
     {
         simulated_egl_error = !strcmp(operation, "shotlost") ? EGL_CONTEXT_LOST : EGL_BAD_SURFACE;
         fprintf(stderr, "FAULT injected operation=%s frame=%d window=%lu\n", operation, armed_frame, (unsigned long)target_window);
         return EGL_FALSE;
     }
     return make_current(display, draw, read, context);
+}
+
+static EGLBoolean tracked_interval(EGLDisplay display, EGLint value)
+{
+    const char* selected = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame == 1 && selected && !strcmp(selected, "interval") && !previous_failure
+        && window_for(eglGetCurrentSurface(EGL_DRAW)) == target_window)
+    {
+        previous_failure = armed_frame;
+        simulated_egl_error = EGL_BAD_MATCH;
+        fprintf(stderr, "FAULT injected operation=interval frame=1\n");
+        return EGL_FALSE;
+    }
+    return swap_interval(display, value);
 }
 
 static void fault_bind(GLenum target, GLuint framebuffer)
@@ -151,14 +178,87 @@ static void fault_gen(GLsizei count, GLuint* names)
     if (!inject("pre", 0)) gen_framebuffers(count, names);
 }
 
+static void observe_query_issue(const char* selected, GLuint id)
+{
+    // Mesa query names are small in this harness. Detect reuse while every prior
+    // result is deliberately reported unavailable, before allowing the real call.
+    static unsigned char used[4096];
+    if (armed_frame <= 0 || id >= sizeof(used)) return;
+    const char* operation = getenv("MXR_EGL_TEST_FAULT");
+    if (operation && !strcmp(operation, selected) && used[id]++)
+        fprintf(stderr, "CHECK reused unavailable query id=%u\n", id);
+}
+
 static void fault_timer(GLuint id, GLenum target)
 {
+    observe_query_issue("timerpool", id);
     if (!inject("timer", 0)) query_counter(id, target);
 }
 
 static void fault_query(GLenum target, GLuint id)
 {
+    observe_query_issue("occpool", id);
     if (!inject("query", 0)) begin_query(target, id);
+}
+
+static unsigned generated_queries;
+static unsigned deleted_queries;
+
+static void fault_gen_queries(GLsizei count, GLuint* ids)
+{
+    const char* selected = getenv("MXR_EGL_TEST_FAULT");
+    const unsigned timer_names = 256 * 4 * 2; // Default packaged BGFX_CONFIG_MAX_VIEWS.
+    if (selected && ((!strcmp(selected, "timeralloc") && generated_queries == 3)
+        || (!strcmp(selected, "occalloc") && generated_queries == timer_names + 3))
+        && inject(selected, 0)) return;
+    gen_queries(count, ids);
+    generated_queries += (unsigned)count;
+}
+
+static void track_delete_queries(GLsizei count, const GLuint* ids)
+{
+    delete_queries(count, ids);
+    for (GLsizei i = 0; i < count; ++i)
+        if (ids[i] != 0) ++deleted_queries;
+}
+
+unsigned mxrEglTestDeletedQueries(void)
+{
+    return deleted_queries;
+}
+
+static void fault_get_query(GLuint id, GLenum pname, GLint* value)
+{
+    const char* selected = getenv("MXR_EGL_TEST_FAULT");
+    if (armed_frame > 0 && selected && (!strcmp(selected, "timerpool") || !strcmp(selected, "occpool")))
+    {
+        if (pname == GL_QUERY_RESULT_AVAILABLE)
+        {
+            *value = GL_FALSE;
+            return;
+        }
+        if (pname == GL_QUERY_RESULT)
+            fprintf(stderr, "CHECK blocking query read while unavailable\n");
+    }
+    get_query(id, pname, value);
+}
+
+static const GLubyte* provide_marker_extension(GLenum pname, GLuint index)
+{
+    const char* selected = getenv("MXR_EGL_TEST_FAULT");
+    if (pname == GL_EXTENSIONS && index == 0 && selected && !strcmp(selected, "marker"))
+        return (const GLubyte*)"GL_EXT_debug_marker";
+    return get_string_indexed(pname, index);
+}
+
+static void fault_marker(GLsizei length, const GLchar* name)
+{
+    if (!inject("marker", 0) && insert_marker) insert_marker(length, name);
+}
+
+static void fault_label(GLenum type, GLuint id, GLsizei length, const GLchar* name)
+{
+    if (!inject("label", 0)) object_label(type, id, length, name);
 }
 
 static EGLint fault_egl_error(void)
@@ -200,10 +300,14 @@ void* dlsym(void* handle, const char* name)
     if (!real_dlsym)
         real_dlsym = (void* (*)(void*, const char*))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
     void* symbol = real_dlsym(handle, name);
+    const char* selected = getenv("MXR_EGL_TEST_FAULT");
+    if (!symbol && selected && !strcmp(selected, "marker") && !strcmp(name, "glInsertEventMarker"))
+        return fault_marker;
     if (!symbol) return symbol;
 #define WRAP(symbol_name, original, replacement) \
     if (strcmp(name, symbol_name) == 0) { original = (__typeof__(original))symbol; return replacement; }
     WRAP("eglCreateWindowSurface", create_window_surface, tracked_surface)
+    WRAP("eglSwapInterval", swap_interval, tracked_interval)
     WRAP("eglSwapBuffers", swap_buffers, tracked_swap)
     WRAP("eglMakeCurrent", make_current, tracked_make_current)
     WRAP("eglGetError", egl_error, fault_egl_error)
@@ -218,6 +322,13 @@ void* dlsym(void* handle, const char* name)
     WRAP("glDeleteFramebuffers", delete_framebuffers, fault_delete)
     WRAP("glQueryCounter", query_counter, fault_timer)
     WRAP("glBeginQuery", begin_query, fault_query)
+    WRAP("glGenQueries", gen_queries, fault_gen_queries)
+    WRAP("glDeleteQueries", delete_queries, track_delete_queries)
+    WRAP("glGetQueryObjectiv", get_query, fault_get_query)
+    WRAP("glGetStringi", get_string_indexed, provide_marker_extension)
+    WRAP("glInsertEventMarker", insert_marker, fault_marker)
+    WRAP("glInsertEventMarkerEXT", insert_marker, fault_marker)
+    WRAP("glObjectLabel", object_label, fault_label)
     WRAP("glDispatchCompute", dispatch_compute, fault_compute)
     WRAP("glCopyImageSubData", copy_image, fault_copy)
 #undef WRAP

@@ -103,8 +103,23 @@ int main(int argc, char** argv)
         XCloseDisplay(display);
         return 0;
     }
+    const bool timerAlloc = 0 == std::strncmp(mode, "fault-timeralloc", 16);
+    const bool occAlloc = 0 == std::strncmp(mode, "fault-occalloc", 14);
+    if (timerAlloc || occAlloc)
+    {
+        auto mark = reinterpret_cast<void (*)(uintptr_t, int)>(dlsym(RTLD_DEFAULT, "mxrEglTestFrame"));
+        if (!mark) return 22;
+        mark(anchor, 1);
+    }
     if (!bgfx::init(init)) return 4;
     phase("main");
+    if (timerAlloc || occAlloc)
+    {
+        auto deleted = reinterpret_cast<unsigned (*)(void)>(dlsym(RTLD_DEFAULT, "mxrEglTestDeletedQueries"));
+        if (!deleted || deleted() != 3) return 32;
+        if (occAlloc == bool(bgfx::getCaps()->supported & BGFX_CAPS_OCCLUSION_QUERY)) return 33;
+        std::fprintf(stderr, "CHECK partial query allocation cleaned up\n");
+    }
     auto getString = reinterpret_cast<PFNGLGETSTRINGPROC>(eglGetProcAddress("glGetString"));
     auto getInteger = reinterpret_cast<PFNGLGETINTEGERVPROC>(eglGetProcAddress("glGetIntegerv"));
     GLint profile = 0;
@@ -184,7 +199,8 @@ int main(int argc, char** argv)
         const bool testResource = 0 == std::strcmp(mode, "fault-pre");
         const bool testDestroy = 0 == std::strcmp(mode, "fault-post");
         const bool testRtt = 0 == std::strcmp(mode, "fault-rtt");
-        const bool testCopy = testRtt || 0 == std::strcmp(mode, "fault-copy");
+        const bool unrelatedBlit = 0 == std::strcmp(mode, "fault-bind-blit");
+        const bool testCopy = testRtt || unrelatedBlit || 0 == std::strcmp(mode, "fault-copy");
         const bool loseScreenshotContext = 0 == std::strcmp(mode, "fault-shotlost");
         const bool loseMain = 0 == std::strcmp(mode, "fault-lost-main");
         const bool testMain = 0 == std::strcmp(mode, "fault-main") || loseMain;
@@ -208,8 +224,12 @@ int main(int argc, char** argv)
             if (!bgfx::isValid(compute)) return 28;
         }
         const bool testQuery = 0 == std::strcmp(mode, "fault-query");
+        const bool timerPool = 0 == std::strcmp(mode, "fault-timerpool");
+        const bool occPool = 0 == std::strcmp(mode, "fault-occpool");
+        const bool testMarker = 0 == std::strncmp(mode, "fault-marker", 12);
+        const bool testLabel = 0 == std::strncmp(mode, "fault-label", 11);
         bgfx::OcclusionQueryHandle query = BGFX_INVALID_HANDLE;
-        if (testQuery) query = bgfx::createOcclusionQuery();
+        if (testQuery || occPool) query = bgfx::createOcclusionQuery();
         bgfx::VertexLayout layout;
         layout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
         static const float vertices[] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
@@ -218,6 +238,25 @@ int main(int argc, char** argv)
         const auto fs = bgfx::createShader(bgfx::copy(fs_clear1_glsl, sizeof(fs_clear1_glsl)));
         const auto program = bgfx::createProgram(vs, fs, true);
         fprintf(stderr, "FAULT windows A=%lu B=%lu\n", window, second);
+        if (timerPool || timerAlloc) bgfx::setDebug(BGFX_DEBUG_PROFILER);
+        const auto submit = [&](bgfx::ViewId view, bgfx::OcclusionQueryHandle occlusion = BGFX_INVALID_HANDLE)
+        {
+            bgfx::setVertexBuffer(0, buffer);
+            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+            if (bgfx::isValid(occlusion)) bgfx::submit(view, program, occlusion);
+            else bgfx::submit(view, program);
+        };
+        if (occPool)
+        {
+            bgfx::setViewRect(0, 0, 0, 16, 16);
+            submit(0, query);
+            for (int frame = 0; frame < 32 && bgfx::getResult(query) == bgfx::OcclusionQueryResult::NoResult; ++frame)
+            {
+                touch(0, defaultFb, 16);
+                bgfx::frame();
+            }
+            if (bgfx::getResult(query) != bgfx::OcclusionQueryResult::Visible) return 34;
+        }
         touch(1, windowFb, 64);
         touch(2, secondFb, 64, 0xe04010ff);
         bgfx::frame();
@@ -245,9 +284,15 @@ int main(int argc, char** argv)
                                             BGFX_TEXTURE_READ_BACK | BGFX_TEXTURE_BLIT_DST);
             bgfx::frame();
         }
-        for (int frame = 1; frame <= 4; ++frame)
+        const bool repeat = nullptr != std::getenv("MXR_EGL_TEST_REPEAT");
+        const auto sampler = bgfx::createUniform("s_faultInput", bgfx::UniformType::Sampler);
+        const int frames = timerPool ? 520 : occPool ? 260 : repeat ? 6 : 4;
+        uint32_t lastArmedFrame = 0;
+        for (int frame = 1; frame <= frames; ++frame)
         {
-            mark((loseMain || testRtt) ? anchor : window, frame);
+            const bool intervalResize = 0 == std::strcmp(mode, "fault-interval-resize");
+            mark((loseMain || testRtt || intervalResize) ? anchor : window, frame);
+            if (intervalResize && frame == 1) bgfx::reset(16, 16, BGFX_RESET_VSYNC | BGFX_RESET_FLIP_AFTER_RENDER);
             if (0 == std::strcmp(mode, "fault-resolve"))
             {
                 if (frame == 1) bgfx::reset(16, 16, BGFX_RESET_MSAA_X4 | BGFX_RESET_FLIP_AFTER_RENDER);
@@ -257,6 +302,7 @@ int main(int argc, char** argv)
             {
                 offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
                 touch(0, offscreen, 16);
+                bgfx::blit(1, staging, 0, 0, bgfx::getTexture(offscreen), 0, 0, 16, 16);
                 bgfx::readTexture(staging, pixels);
             }
             if (testDownload && frame == 1)
@@ -267,7 +313,14 @@ int main(int argc, char** argv)
                 bgfx::blit(1, staging, 0, 0, bgfx::getTexture(offscreen), 0, 0, 16, 16);
             }
             touch(1, windowFb, 64);
-            touch(2, secondFb, 64, 0xe04010ff);
+            touch(2, secondFb, 64, 0xe04010ff + (repeat ? uint32_t(frame - 1) << 8 : 0));
+            if (testRtt)
+            {
+                bgfx::setTexture(0, sampler, bgfx::getTexture(offscreen));
+                bgfx::setVertexBuffer(0, buffer);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+                bgfx::submit(1, program);
+            }
             if (testMain)
             {
                 bgfx::setViewFrameBuffer(0, defaultFb);
@@ -276,13 +329,27 @@ int main(int argc, char** argv)
                 bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
                 bgfx::submit(0, program);
             }
-            if (testQuery)
+            if (testQuery || occPool)
             {
                 bgfx::setViewFrameBuffer(0, defaultFb);
                 bgfx::setViewRect(0, 0, 0, 16, 16);
-                bgfx::setVertexBuffer(0, buffer);
-                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
-                bgfx::submit(0, program, query);
+                if (!occPool || frame <= 257) submit(0, query);
+                else
+                {
+                    for (bool visible : {false, true})
+                    {
+                        bgfx::setCondition(query, visible);
+                        submit(0);
+                    }
+                }
+            }
+            if (timerPool || timerAlloc) touch(0, defaultFb, 16);
+            if (testLabel && frame == 1) bgfx::setName(buffer, "injected-label");
+            if (testMarker && frame == 1)
+            {
+                touch(0, defaultFb, 16);
+                bgfx::setMarker("injected-marker");
+                submit(0);
             }
             if (testCompute)
             {
@@ -296,7 +363,7 @@ int main(int argc, char** argv)
                 bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
                 bgfx::submit(1, program);
             }
-            if (frame == 1)
+            if (frame == 1 || ((timerPool || occPool) && frame == frames))
             {
                 if (testDestroy)
                 {
@@ -304,10 +371,19 @@ int main(int argc, char** argv)
                     bgfx::destroy(offscreen);
                     offscreen = BGFX_INVALID_HANDLE;
                 }
+                if (testMain || 0 == std::strcmp(mode, "fault-resolve"))
+                    bgfx::requestScreenShot(defaultFb, "fault-main-target");
                 bgfx::requestScreenShot(windowFb, "fault-a");
                 bgfx::requestScreenShot(secondFb, "fault-b");
             }
-            bgfx::frame();
+            if (repeat)
+            {
+                char token[32];
+                std::snprintf(token, sizeof(token), "repeat-b-%d", frame);
+                if (frame != 1) bgfx::requestScreenShot(secondFb, token);
+                if (frame == 6) bgfx::requestScreenShot(windowFb, "repeat-a-six");
+            }
+            lastArmedFrame = bgfx::frame();
             if (frame == 1 && (0 == std::strncmp(mode, "fault-lost", 10) || loseScreenshotContext))
             {
                 if (bgfx::getRendererType() != bgfx::RendererType::Noop) return 24;
@@ -315,6 +391,47 @@ int main(int argc, char** argv)
             }
         }
         mark(window, -1);
+        if (timerAlloc || timerPool)
+        {
+            const bgfx::Stats* stats = bgfx::getStats();
+            if (stats->cpuTimeBegin == 0 || stats->cpuTimeEnd < stats->cpuTimeBegin
+                || stats->gpuTimeBegin || stats->gpuTimeEnd || stats->gpuFrameNum) return 35;
+            bool cpuView = false;
+            for (uint16_t i = 0; i < stats->numViews; ++i)
+            {
+                const bgfx::ViewStats& view = stats->viewStats[i];
+                if (view.view == 0 && view.cpuTimeBegin && view.cpuTimeEnd >= view.cpuTimeBegin
+                    && !view.gpuTimeBegin && !view.gpuTimeEnd && !view.gpuFrameNum) cpuView = true;
+            }
+            if (!cpuView) return 36;
+            std::fprintf(stderr, "CHECK CPU frame and view timing preserved without a GPU sample\n");
+            if (timerPool)
+            {
+                for (int i = 0; i < 32 && bgfx::getStats()->gpuFrameNum <= lastArmedFrame; ++i)
+                {
+                    touch(0, defaultFb, 16);
+                    bgfx::frame();
+                }
+                if (bgfx::getStats()->gpuFrameNum <= lastArmedFrame) return 38;
+                std::fprintf(stderr, "CHECK GPU timing resumed with a fresh sample\n");
+            }
+            bgfx::setDebug(BGFX_DEBUG_NONE);
+        }
+        if (occPool)
+        {
+            if (bgfx::getResult(query) != bgfx::OcclusionQueryResult::NoResult
+                || bgfx::getStats()->numPrims[bgfx::Topology::TriList] != 2) return 37;
+            std::fprintf(stderr, "CHECK both conditional draws rendered without an occlusion result\n");
+            submit(0, query);
+            for (int i = 0; i < 32 && bgfx::getResult(query) == bgfx::OcclusionQueryResult::NoResult; ++i)
+            {
+                touch(0, defaultFb, 16);
+                bgfx::frame();
+            }
+            if (bgfx::getResult(query) != bgfx::OcclusionQueryResult::Visible) return 39;
+            std::fprintf(stderr, "CHECK occlusion resumed with a fresh sample\n");
+        }
+        bgfx::destroy(sampler);
         if (bgfx::isValid(offscreen)) bgfx::destroy(offscreen);
         if (bgfx::isValid(staging))
         {
