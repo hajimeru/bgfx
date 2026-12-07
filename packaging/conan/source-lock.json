@@ -3,8 +3,8 @@
   "dependencies": {
     "bgfx": {
       "repository": "https://github.com/hajimeru/bgfx",
-      "commit": "1820f47383872bd2831a815254ba67745e62d857",
-      "directoryName": "bgfx-1820f47383872bd2831a815254ba67745e62d857"
+      "commit": "da23ea80b6d944fc076d58b8139a23d7c2ec879d",
+      "directoryName": "bgfx-da23ea80b6d944fc076d58b8139a23d7c2ec879d"
     },
     "bx": {
       "repository": "https://github.com/hajimeru/bx",
@@ -34,96 +34,5 @@
       "Vulkan": "spirv"
     }
   },
-  "patches": [
-    {
-      "description": "OpenGL GLSL 150 shader header",
-      "dependency": "bgfx",
-      "commit": "46716128d7fcb2f16b9a79e72979fa8bd710d500"
-    },
-    {
-      "description": "Vulkan vertex shader gl_PointSize",
-      "dependency": "bgfx",
-      "commit": "c29978fb7db5ebc144e2ce515e6088385f89ef99",
-      "application": "Backport to equivalent vertex output declaration in API 154, preserving all nine added lines"
-    },
-    {
-      "description": "Keep OpenGL VAOs within their active context",
-      "dependency": "bgfx",
-      "commit": "dd57882e5e73f78e6f3ff4ea56c41983ba1bedb9"
-    },
-    {
-      "description": "Skip EGL window GPU queries in the main context pools",
-      "dependency": "bgfx",
-      "commit": "d72d5ac824f364448bf9cad7e56d8ff69d056087"
-    },
-    {
-      "description": "Restore the EGL main context after temporary swaps and keep framebuffer resolve in its owning context",
-      "dependency": "bgfx",
-      "commit": "83cc3c308cf3070185d0449d97a54ea0fe7651cd"
-    },
-    {
-      "description": "Resolve the last EGL target before trailing blits and clear clipped window query results",
-      "dependency": "bgfx",
-      "commit": "c43157fe5a188ef0e5ce0f8ba3c2416af89f9e2b"
-    },
-    {
-      "description": "Isolate recoverable EGL and OpenGL output faults and report their disposition",
-      "dependency": "bgfx",
-      "commit": "2cf61b6f1a91c32b5bb274561f1d80734411ea69"
-    },
-    {
-      "description": "Protect EGL transfer, query and framebuffer recovery boundaries",
-      "dependency": "bgfx",
-      "commit": "00a6a1d79752c5de11f574bd9e71ae2afa54b005"
-    },
-    {
-      "description": "Reject failed EGL transfers and stale render targets",
-      "dependency": "bgfx",
-      "commit": "4a632949f5e247e0d64751854090a2ff809fa737"
-    },
-    {
-      "description": "Prefix and escape BGFX fallback runtime output",
-      "dependency": "bgfx",
-      "commit": "491c4b8c239dd176da19bf59a112be07d3172f34"
-    },
-    {
-      "description": "Retain context addresses and mark truncated fallback logs",
-      "dependency": "bgfx",
-      "commit": "677db8ff1555a059e0e0d519e3e23229883e7b96"
-    },
-    {
-      "description": "Contain rendering faults and retire Vulkan swapchains",
-      "dependency": "bgfx",
-      "commit": "8e83033759518734b8c2b08fd5cb81b7abba3d8e"
-    },
-    {
-      "description": "Recover EGL resource work and Vulkan window and buffer failures",
-      "dependency": "bgfx",
-      "commit": "8f17eff93026b0d497cf74b60d62ac32c02fa80a"
-    },
-    {
-      "description": "Bound EGL resource replay and protect dependent outputs",
-      "dependency": "bgfx",
-      "patch": "0013-Bound-EGL-resource-replay-and-protect-dependent-outputs.patch",
-      "sha256": "e72da349d55e00708f59d0d9375ffc4779c4ff78270573c36c3d7c0599951b47"
-    },
-    {
-      "description": "Isolate rejected OpenGL draw inputs",
-      "dependency": "bgfx",
-      "patch": "0014-Isolate-rejected-OpenGL-draw-inputs.patch",
-      "sha256": "8e3f64a800137a6f4e8ed76dbcbab059f8a564bde2771a0adbf885cd7123f5a5"
-    },
-    {
-      "description": "Contain graphics failures and recover window output",
-      "dependency": "bgfx",
-      "patch": "0015-Contain-graphics-failures-and-recover-window-output.patch",
-      "sha256": "4904d74559572f1868994a7a8e4c8590bc9908057fa57fd2fa375a65d948f278"
-    },
-    {
-      "description": "Report OpenGL startup through the active context",
-      "dependency": "bgfx",
-      "patch": "0016-Report-OpenGL-startup-through-the-active-context.patch",
-      "sha256": "dc46f141eba7e2a7f2dfe35e839f792a1e3537518b5f03f558725675ea1d3e34"
-    }
-  ]
+  "patches": []
 }

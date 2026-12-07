@@ -1,9 +1,11 @@
-# Patched BGFX Conan package
+# MxRender BGFX Conan package
 
 The fork packages BGFX API 154 as `bgfx/1.154.0-mxrpatches.1@internal/mxrender`.
-The [source lock](source-lock.json) pins BGFX, bimg, bx, and bgfx.cmake. The
-[patches](patches) add the GLSL 150 OpenGL shader header, Vulkan vertex shader
-`gl_PointSize` support, and correct EGL context ownership for VAOs and framebuffers. EGL
+The [source lock](source-lock.json) records the BGFX fork revision on the
+`mxrender-pinned` branch and the pinned bimg, bx, and bgfx.cmake revisions.
+The staged BGFX tree is a Git archive of that fork commit. It includes the
+GLSL 150 header, Vulkan `gl_PointSize`, EGL context ownership fixes, and
+the launcher-controlled RenderDoc settings. EGL
 window views retain CPU profiling. GPU queries continue on the main context,
 and window draws proceed when a GPU query is unavailable.
 
@@ -83,11 +85,16 @@ fork root, stage the recipe into a new directory.
 python packaging/conan/stage.py ../bgfx-conan-stage
 ```
 
-By default the staging script fetches the four locked commits and archives their
-trees, then applies the patches to the staged BGFX tree. For offline staging,
-pass `--local-repos <directory>`. That directory must contain Git repositories
-named `bgfx`, `bx`, `bimg`, and `bgfx.cmake` with the respective commits.
-Checked-out branches and working-tree changes have no effect on staging.
+Staging exports BGFX directly from the locked fork checkout. Use
+`--bgfx-repo <checkout>` when the fork is in a different directory. The
+script fetches bx, bimg, and bgfx.cmake by default. Use
+`--local-repos <directory>` to export those three repositories offline.
+Working-tree edits and the currently checked-out branches do not affect
+the archived commits.
+
+An assembled Conan source ZIP already contains the recipe and `upstream/`
+trees. Run `conan create . --no-remote` with the matching profiles and
+user/channel from the extracted root.
 
 Create the Debug package on Windows with the MSVC Debug runtime.
 
