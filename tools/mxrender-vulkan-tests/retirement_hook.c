@@ -118,9 +118,23 @@ static VkResult wait_hook(VkDevice d,uint32_t n,const VkFence* f,VkBool32 all,ui
         force_fence_allocation = 1;
         return VK_TIMEOUT;
     }
-    if (frame==12 && timeout && teardown_failures < 2 && getenv("RETIREMENT_WAIT_OOM"))
-        for (uint32_t j=0;j<n;++j) if (f[j] && f[j]==teardown_fence)
-        {++teardown_failures;fprintf(stderr,"RET teardown_wait_oom\n"); return VK_ERROR_OUT_OF_HOST_MEMORY;}
+    if (frame == 12 && teardown_fence && getenv("RETIREMENT_WAIT_OOM"))
+    {
+        for (uint32_t j = 0; j < n; ++j)
+        {
+            if (f[j] != teardown_fence)
+                continue;
+            // Keep this generation pending through nonblocking collection so shutdown waits on it.
+            if (!timeout)
+                return VK_TIMEOUT;
+            if (teardown_failures < 2)
+            {
+                ++teardown_failures;
+                fprintf(stderr, "RET teardown_wait_oom\n");
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+    }
     if (delayed && !timeout && frame>=4 && frame<=(getenv("RETIREMENT_CLOSE") ? 6 : 5))
         for (uint32_t j=0;j<n;++j) if (f[j]==delayed) { fprintf(stderr,"RET hold=%d\n",frame); return VK_TIMEOUT; }
     return wait_fences(d,n,f,all,timeout);
