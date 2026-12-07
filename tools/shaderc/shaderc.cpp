@@ -2274,6 +2274,15 @@ namespace bgfx
 							"#define gl_Position _varying_.gl_Position\n"
 							);
 
+						if (ShadingLang::SpirV == profile->lang
+						&&  !bx::findIdentifierMatch(input, "gl_PointSize").isEmpty() )
+						{
+							preprocessor.writef(
+								"\t[[vk::builtin(\"PointSize\")]] float gl_PointSize : PSIZE;\n"
+								"#define gl_PointSize _varying_.gl_PointSize\n"
+								);
+						}
+
 						for (InOut::const_iterator it = shaderOutputs.begin(), itEnd = shaderOutputs.end(); it != itEnd; ++it)
 						{
 							VaryingMap::const_iterator varyingIt = varyingMap.find(*it);
