@@ -11,7 +11,7 @@ cases = sys.argv[2:] or [
     "timer", "timer-control", "occlusion", "occlusion-control", "occlusion-reuse", "resize",
     "resize-control", "resize-flip-after", "screenshot", "screenshot-control", "msaa", "last-msaa-blit",
 ]
-if "msaa" in cases:
+if "msaa" in cases or any(case.startswith("fault-msaa-") for case in cases):
     cases = ["msaa-control", *[case for case in cases if case != "msaa-control"]]
 
 def tga_center(path):
@@ -22,10 +22,18 @@ def tga_center(path):
     return tuple(pixels[offset:offset + 3][::-1])
 
 failures = 0
-for case in cases:
-    directory = output / case
+for name in cases:
+    flip_before = name.endswith("-fbo-before")
+    incomplete = name.endswith("-fbo") or flip_before
+    case = name.removesuffix("-before").removesuffix("-fbo") if incomplete else name
+    rtt_clear = case in ("fault-rtt-clear", "fault-rtt-clear-depth")
+    directory = output / name
     directory.mkdir()
     env = dict(os.environ)
+    if incomplete or case.startswith("fault-refresh") or case == "fault-msaa-status":
+        env["MXR_EGL_TEST_INCOMPLETE_FBO"] = "1"
+    if flip_before:
+        env["MXR_EGL_TEST_FLIP_BEFORE"] = "1"
     if case.startswith(("resize", "screenshot", "msaa", "last-msaa-blit")):
         env["LD_PRELOAD"] = str(output / "trace.so")
     if case.startswith("fault-"):
@@ -35,6 +43,16 @@ for case in cases:
             env["MXR_EGL_TEST_FAULT"] = case.split("-")[1]
         if case == "fault-label-pending":
             env["MXR_EGL_TEST_FAULT"] = "labelpending"
+        if case.startswith("fault-texture-"):
+            env["MXR_EGL_TEST_FAULT"] = case.removeprefix("fault-")
+        if case.startswith("fault-msaa-"):
+            env["MXR_EGL_TEST_FAULT"] = case.removeprefix("fault-")
+        if rtt_clear:
+            env["MXR_EGL_TEST_FAULT"] = "clear"
+        if case.startswith("fault-lost-gl"):
+            env["MXR_EGL_TEST_FAULT"] = "lost-gl"
+        if case == "fault-lost-readback":
+            env["MXR_EGL_TEST_FAULT"] = "lost-readback"
         if case.endswith("-repeat"):
             env["MXR_EGL_TEST_REPEAT"] = "1"
         if case.endswith("-strict"):
@@ -88,7 +106,8 @@ for case in cases:
         data = log.split("CHECK main", 1)[1]
         if case.endswith("-strict"):
             assert result.returncode != 0 and "BGFX FATAL" in data
-            assert ("EGL" in data if case in ("fault-mainrestore-strict", "fault-sidesurface-strict") else "GL_INVALID_OPERATION" in data)
+            expected = "GL_CONTEXT_LOST" if case == "fault-lost-gl-strict" else "GL_INVALID_OPERATION"
+            assert ("EGL" in data if case in ("fault-mainrestore-strict", "fault-sidesurface-strict") else expected in data)
             print(f"PASS {case}")
             continue
         assert result.returncode == 0, next(
@@ -96,6 +115,24 @@ for case in cases:
             f"process exited {result.returncode}",
         )
         assert "CHECK finished" in data
+        if case == "window-extent":
+            expected = {
+                "grown-window": (96, 96, (32, 64, 192)),
+                "unchanged-window": (64, 64, (16, 176, 48)),
+                "new-generation": (48, 48, (224, 64, 16)),
+            }
+            for shot, (w, h, color) in expected.items():
+                path = directory / f"{shot}.tga"
+                payload = path.read_bytes()
+                assert int.from_bytes(payload[12:14], "little") == w, shot
+                assert int.from_bytes(payload[14:16], "little") == h, shot
+                step = payload[16] // 8
+                for x, y in ((3, 3), (w // 2, h // 2), (w - 4, h - 4)):
+                    offset = 18 + payload[0] + (y * w + x) * step
+                    assert tuple(payload[offset:offset + 3][::-1]) == color, (shot, x, y)
+            assert "CHECK resize preserved generation=" in data
+            print(f"PASS {case}")
+            continue
         if case == "fallback-after":
             entries = [entry for entry in data.splitlines() if "after callback: 88% {teardown}" in entry]
             assert len(entries) == 1 and entries[0].startswith("[MXR_BGFX] event=bgfx_fallback ")
@@ -104,7 +141,62 @@ for case in cases:
         if case.startswith("fault-"):
             a, b = re.search(r"FAULT windows A=(\d+) B=(\d+)", data).groups()
             first_frame = set(re.findall(r"FAULT present frame=1 window=(\d+)", data))
-            if case == "fault-label-pending":
+            if incomplete:
+                operation = "glClear" if rtt_clear else {
+                    "fault-clear": "glClear", "fault-draw": "glDraw",
+                    "fault-read": "glReadPixels", "fault-resolve": "glBlitFramebuffer",
+                    "fault-status": "glCheckFramebufferStatus"}[case]
+                error = "0x8cd7" if case == "fault-status" else "0x506"
+                assert re.search(rf"error={error} operation={operation}", data), operation
+                assert f"FAULT present frame=2 window={b}" in data
+                if not rtt_clear:
+                    assert tga_center(directory / "fbo-restored-a.tga") == (48, 192, 64)
+                    assert tga_center(directory / "fbo-restored-b.tga") == (224, 64, 16)
+                if case == "fault-clear":
+                    assert a not in first_frame and b in first_frame
+                    assert f"FAULT present frame=2 window={a}" in data
+            if flip_before:
+                assert f"FAULT present frame=2 window={a}" not in data
+                assert f"FAULT present frame=3 window={a}" in data
+                assert not (directory / "fault-a.tga").exists()
+            elif case.startswith("fault-msaa-"):
+                pattern = (r"error=0x501 operation=glRenderbufferStorageMultisample" if case == "fault-msaa-storage"
+                           else r"error=0x8cd7 operation=glCheckFramebufferStatus")
+                fault = re.search(r"EGL GL fault #(\d+) " + pattern + r".*phase=main-msaa-resize", data)
+                assert fault and f"EGL GL fault #{fault[1]} action=use-single-sample-main" in data
+                assert f"EGL GL fault #{fault[1]} action=resume-main-msaa" in data
+                assert a in first_frame and b in first_frame
+                assert tga_center(directory / "fault-main-target.tga") == (48, 192, 64)
+                assert tga_center(directory / "msaa-restored-main.tga") == tga_center(output / "msaa-control" / "msaa-main-shot.tga")
+                assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
+            elif case.startswith("fault-refresh"):
+                fault = re.search(r"EGL GL fault #(\d+) error=0x8cd7 operation=glCheckFramebufferStatus .*phase=framebuffer-refresh", data)
+                assert fault and f"EGL GL fault #{fault[1]} action=skip-dependent-blit" in data
+                assert f"EGL GL fault #{fault[1]} action=resume-framebuffer-refresh" in data
+                repeated = case.endswith("-repeat")
+                restored_frame = 6 if repeated else 2
+                assert all(f"FAULT present frame={n} window={a}" not in data for n in range(1, restored_frame))
+                assert f"FAULT present frame={restored_frame} window={a}" in data
+                assert all(f"FAULT present frame={n} window={b}" in data for n in range(1, 7 if repeated else 5))
+                assert data.count("FAULT injected operation=refresh") == restored_frame - 1
+                assert len(re.findall(rf"NOTICE action=7 id={fault[1]} .*readback=0x[0-9a-f]+", data)) == 1
+                assert "CHECK rewritten RTT readback matches pixels" in data
+            elif rtt_clear or case == "fault-texture-update":
+                pattern = (r"error=0x506 operation=glClear" if rtt_clear else
+                           r"error=0x501 operation=texSubImage\(.*phase=resource-update-texture")
+                fault = re.search(r"EGL GL fault #(\d+) " + pattern, data)
+                assert fault and f"EGL GL fault #{fault[1]} action=skip-dependent-blit" in data
+                assert f"EGL GL fault #{fault[1]} action=resume-blit-destination" in data
+                if case == "fault-texture-update":
+                    assert f"EGL GL fault #{fault[1]} action=resume-texture-update" in data
+                assert len(re.findall(rf"NOTICE action=7 id={fault[1]} .*readback=0x[0-9a-f]+", data)) == 1
+                assert a not in first_frame and f"FAULT present frame=2 window={a}" not in data
+                assert all(f"FAULT present frame={n} window={b}" in data for n in range(1, 5))
+                assert f"FAULT present frame=3 window={a}" in data
+                assert "CHECK rewritten RTT readback matches pixels" in data
+                assert not (directory / "fault-a.tga").exists()
+                assert (directory / "rtt-restored-a.tga").exists()
+            elif case == "fault-label-pending":
                 assert "FAULT injected operation=labelpending" in data
                 fault = re.search(r"EGL GL fault #(\d+) error=0x502 .*origin=pending phase=resource-annotation", data)
                 assert fault and f"EGL GL fault #{fault[1]} action=skip-frame" in data
@@ -145,6 +237,19 @@ for case in cases:
                 assert "action=retire-device" in data
                 assert "CHECK device-lost fallback is Noop" in data
                 assert not re.search(r"FAULT present frame=[2-4] window=", data)
+                assert "MEMORY LEAK" not in data
+                if case == "fault-lost-gl":
+                    fault = re.search(r"EGL GL fault #(\d+) error=0x507 operation=glDraw", data)
+                    assert fault and f"EGL GL fault #{fault[1]} action=retire-device" in data
+                    assert data.count("action=retire-device") == 1
+                    assert len(re.findall(rf"NOTICE action=5 id={fault[1]} ", data)) == 1
+                    assert len(re.findall(rf"NOTICE action=4 id={fault[1]} .*generation=[1-9]\d* shot=fault-[ab]", data)) == 2
+                    assert len(re.findall(rf"NOTICE action=7 id={fault[1]} .*readback=0x[0-9a-f]+", data)) == 1
+                if case == "fault-lost-readback":
+                    fault = re.search(r"EGL GL fault #(\d+) error=0x507 operation=glGetTexImage", data)
+                    assert fault and f"EGL GL fault #{fault[1]} action=retire-device" in data
+                    assert "FAULT glBindFramebuffer after readback context loss" not in data
+                    assert len(re.findall(rf"NOTICE action=7 id={fault[1]} .*readback=0x[0-9a-f]+", data)) == 1
             elif case == "fault-bind-flip-before":
                 assert "FAULT injected operation=bind" in data
                 assert "action=skip-window-output" in data
@@ -186,13 +291,22 @@ for case in cases:
                 assert a in first_frame and b in first_frame
                 assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
                 assert not (directory / "fault-main-target.tga").exists()
-            elif case in ("fault-copy", "fault-pre"):
-                assert f"FAULT injected operation={case.split('-')[1]}" in data
+            elif case in ("fault-copy", "fault-pre", "fault-status", "fault-texture-storage", "fault-texture-name"):
+                assert f"FAULT injected operation={case.removeprefix('fault-')}" in data
                 assert a in first_frame and b in first_frame
                 assert tga_center(directory / "fault-a.tga") == (48, 192, 64)
                 assert tga_center(directory / "fault-b.tga") == (224, 64, 16)
-                if case == "fault-pre":
+                if case in ("fault-pre", "fault-status", "fault-texture-storage", "fault-texture-name"):
                     assert "action=discard-readback" in data
+                if case in ("fault-texture-storage", "fault-texture-name"):
+                    call = "texImage" if case == "fault-texture-storage" else "glGenTextures"
+                    fault = re.search(rf"EGL GL fault #(\d+) error=0x501 operation={call}\(.*phase=resource-create-texture", data)
+                    assert fault and f"EGL GL fault #{fault[1]} action=discard-incomplete-texture" in data
+                    assert f"EGL GL fault #{fault[1]} action=skip-framebuffer-creation" in data
+                    assert f"EGL GL fault #{fault[1]} action=skip-dependent-blit-destination" in data
+                    assert not re.search(r"EGL GL fault #\d+ error=0x\w+ operation=glCopyImageSubData", data)
+                    assert len(re.findall(rf"NOTICE action=7 id={fault[1]} .*readback=0x[0-9a-f]+", data)) == 1
+                    assert "CHECK rewritten RTT readback matches pixels" in data
             elif case == "fault-rtt":
                 assert "FAULT injected operation=rtt" in data
                 assert "action=skip-dependent-blit" in data
@@ -284,13 +398,13 @@ for case in cases:
             assert reference not in ((0, 0, 0), (224, 64, 16))
             assert tga_center(directory / "msaa-main-shot.tga") == reference
             assert tga_center(directory / "msaa-window-shot.tga") == (224, 64, 16)
-        print(f"PASS {case}")
+        print(f"PASS {name}")
     except subprocess.TimeoutExpired as error:
         (directory / "probe.log").write_bytes(error.stdout or b"")
-        print(f"FAIL {case}: {error}")
+        print(f"FAIL {name}: {error}")
         failures += 1
     except (AssertionError, OSError, TypeError) as error:
-        print(f"FAIL {case}: {error}")
+        print(f"FAIL {name}: {error}")
         failures += 1
 
 sys.exit(bool(failures))

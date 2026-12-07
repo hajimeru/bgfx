@@ -36,8 +36,9 @@ green = (0, 255, 0)
 preserve = fault in {'map', 'staging'} and kind.startswith('dedicated')
 assert pixel('a-failure') == (green if fault.startswith('control') or preserve else (32, 64, 160)), pixel('a-failure')
 assert pixel('a-retry') == green, pixel('a-retry')
-assert pixel('b-failure') == (160, 64, 32), pixel('b-failure')
-assert pixel('b-retry') == (160, 64, 33), pixel('b-retry')
+unused_storage = 'unused-storage' in kind
+assert pixel('b-failure') == (green if unused_storage else (160, 64, 32)), pixel('b-failure')
+assert pixel('b-retry') == (green if unused_storage else (160, 64, 33)), pixel('b-retry')
 frames = 2
 if 'dynamic' in kind and fault in {'map', 'staging', 'control-large'}:
     assert pixel('a-recreate') == green, pixel('a-recreate')

@@ -44,24 +44,26 @@ namespace bgfx { namespace gl
 	EGL_IMPORT_FUNC(PFNEGLDESTROYCONTEXTPROC,       eglDestroyContext);       \
 	EGL_IMPORT_FUNC(PFNEGLDESTROYSURFACEPROC,       eglDestroySurface);       \
 	EGL_IMPORT_FUNC(PFNEGLGETCURRENTCONTEXTPROC,    eglGetCurrentContext);    \
+	EGL_IMPORT_FUNC(PFNEGLGETCURRENTDISPLAYPROC,    eglGetCurrentDisplay);    \
 	EGL_IMPORT_FUNC(PFNEGLGETCURRENTSURFACEPROC,    eglGetCurrentSurface);    \
-	EGL_IMPORT_FUNC(PFNEGLGETPLATFORMDISPLAYPROC,   eglGetPlatformDisplay);   \
 	EGL_IMPORT_FUNC(PFNEGLGETDISPLAYPROC,           eglGetDisplay);           \
 	EGL_IMPORT_FUNC(PFNEGLGETERRORPROC,             eglGetError);             \
 	EGL_IMPORT_FUNC(PFNEGLGETPROCADDRESSPROC,       eglGetProcAddress);       \
 	EGL_IMPORT_FUNC(PFNEGLINITIALIZEPROC,           eglInitialize);           \
 	EGL_IMPORT_FUNC(PFNEGLMAKECURRENTPROC,          eglMakeCurrent);          \
-	EGL_IMPORT_FUNC(PFNEGLRELEASETHREADPROC,        eglReleaseThread);        \
 	EGL_IMPORT_FUNC(PFNEGLSWAPBUFFERSPROC,          eglSwapBuffers);          \
 	EGL_IMPORT_FUNC(PFNEGLSWAPINTERVALPROC,         eglSwapInterval);         \
 	EGL_IMPORT_FUNC(PFNEGLTERMINATEPROC,            eglTerminate);            \
 	EGL_IMPORT_FUNC(PFNEGLQUERYSTRINGPROC,          eglQueryString);          \
+	EGL_IMPORT_FUNC(PFNEGLQUERYAPIPROC,             eglQueryAPI);             \
 	EGL_IMPORT_FUNC(PFNEGLGETCONFIGSPROC,           eglGetConfigs);           \
 	EGL_IMPORT_FUNC(PFNEGLGETCONFIGATTRIBPROC,      eglGetConfigAttrib);      \
 
 #define EGL_IMPORT_FUNC(_proto, _func) _proto _func
 EGL_IMPORT
 #undef EGL_IMPORT_FUNC
+
+	void eglClose(void* _handle);
 
 	void* eglOpen()
 	{
@@ -73,12 +75,21 @@ EGL_IMPORT
 #endif // BX_PLATFORM_*
 			);
 
-		BGFX_FATAL(NULL != handle, Fatal::UnableToInitialize, "Failed to load libEGL dynamic library.");
+		if (NULL == handle)
+		{
+			recordOpenGLStartupFailure("egl_library", "dlopen(libEGL)", 0);
+			return NULL;
+		}
 
-#define EGL_IMPORT_FUNC(_proto, _func)         \
-	_func = (_proto)bx::dlsym(handle, #_func); \
-	BX_TRACE("%p " #_func, _func);             \
-	BGFX_FATAL(NULL != _func, Fatal::UnableToInitialize, "Failed get " #_func ".")
+#define EGL_IMPORT_FUNC(_proto, _func)                         \
+	_func = (_proto)bx::dlsym(handle, #_func);                  \
+	BX_TRACE("%p " #_func, _func);                              \
+	if (NULL == _func)                                        \
+	{                                                         \
+		recordOpenGLStartupFailure("egl_symbols", #_func, 0);  \
+		eglClose(handle);                                     \
+		return NULL;                                          \
+	}
 EGL_IMPORT
 #undef EGL_IMPORT_FUNC
 
@@ -87,7 +98,10 @@ EGL_IMPORT
 
 	void eglClose(void* _handle)
 	{
-		bx::dlclose(_handle);
+		if (NULL != _handle)
+		{
+			bx::dlclose(_handle);
+		}
 
 #define EGL_IMPORT_FUNC(_proto, _func) _func = NULL
 EGL_IMPORT
@@ -111,7 +125,6 @@ EGL_IMPORT
 		WL_EGL_FUNC(struct wl_egl_window *, wl_egl_window_create, (struct wl_surface *, int, int) ) \
 		WL_EGL_FUNC(void, wl_egl_window_destroy, (struct wl_egl_window *))                          \
 		WL_EGL_FUNC(void, wl_egl_window_resize, (struct wl_egl_window *, int, int, int, int))       \
-		WL_EGL_FUNC(void, wl_egl_window_get_attached_size, (struct wl_egl_window *, int *, int *) ) \
 
 #	define WL_EGL_FUNC(rt, fname, params)     \
 		typedef rt(*PFNWLEGL_##fname) params; \
@@ -121,12 +134,25 @@ WL_EGL_IMPORT
 
 #	undef WL_EGL_FUNC
 
+	void waylandEglClose(void* _handle);
+
 	void* waylandEglOpen()
 	{
 		void* handle = bx::dlopen("libwayland-egl.so.1");
-		BGFX_FATAL(handle != NULL, Fatal::UnableToInitialize, "Could not dlopen() libwayland-egl.so.1");
+		if (!handle)
+		{
+			recordOpenGLStartupFailure("egl_library", "dlopen(libwayland-egl.so.1)", 0);
+			return NULL;
+		}
 
-#	define WL_EGL_FUNC(rt, fname, params) fname = (PFNWLEGL_##fname) bx::dlsym(handle, #fname);
+#	define WL_EGL_FUNC(rt, fname, params)                           \
+		fname = (PFNWLEGL_##fname)bx::dlsym(handle, #fname);         \
+		if (!fname)                                               \
+		{                                                         \
+			recordOpenGLStartupFailure("egl_symbols", #fname, 0);  \
+			waylandEglClose(handle);                              \
+			return NULL;                                          \
+		}
 		WL_EGL_IMPORT
 #	undef WL_EGL_FUNC
 
@@ -300,9 +326,26 @@ WL_EGL_IMPORT
 #	endif // BX_PLATFORM_RPI
 
 		m_eglDll = eglOpen();
+#if BGFX_USE_GL_DYNAMIC_LIB
+		if (NULL == m_eglDll)
+		{
+			destroy();
+			return;
+		}
+#endif
 
+		const auto fail = [this](const char* _stage, const char* _operation, EGLint _error)
+		{
+			recordOpenGLStartupFailure(_stage, _operation, uint32_t(_error));
+			destroy();
+		};
 		if (NULL == g_platformData.context)
 		{
+			m_previousContext = eglGetCurrentContext();
+			m_previousDisplay = eglGetCurrentDisplay();
+			m_previousDraw = eglGetCurrentSurface(EGL_DRAW);
+			m_previousRead = eglGetCurrentSurface(EGL_READ);
+			m_previousApi = eglQueryAPI();
 #	if BX_PLATFORM_RPI
 			g_platformData.ndt = EGL_DEFAULT_DISPLAY;
 #	endif // BX_PLATFORM_RPI
@@ -320,12 +363,34 @@ WL_EGL_IMPORT
 #	endif // BX_PLATFORM_WINDOWS
 
 			m_display = eglGetDisplay(NULL == ndt ? EGL_DEFAULT_DISPLAY : ndt);
-			BGFX_FATAL(m_display != EGL_NO_DISPLAY, Fatal::UnableToInitialize, "Failed to create display %p", m_display);
+			if (EGL_NO_DISPLAY == m_display)
+			{
+				fail("egl_display", "eglGetDisplay", eglGetError());
+				return;
+			}
 
+			// A caller such as Qt may already have initialized this EGLDisplay.
+			// eglInitialize does not retain it, and terminating it would affect the caller.
+			const bool initializedAlready = m_previousDisplay == m_display
+				|| NULL != eglQueryString(m_display, EGL_VERSION);
+			if (!initializedAlready)
+			{
+				eglGetError();
+			}
 			EGLint major = 0;
 			EGLint minor = 0;
 			EGLBoolean success = eglInitialize(m_display, &major, &minor);
-			BGFX_FATAL(success && major >= 1 && minor >= 3, Fatal::UnableToInitialize, "Failed to initialize %d.%d", major, minor);
+			if (!success)
+			{
+				fail("egl_initialize", "eglInitialize", eglGetError());
+				return;
+			}
+			m_ownsDisplay = !initializedAlready;
+			if (major < 1 || (1 == major && minor < 3))
+			{
+				fail("egl_initialize", "eglInitialize", EGL_SUCCESS);
+				return;
+			}
 
 			BX_TRACE("EGL info:");
 			const char* clientApis = eglQueryString(m_display, EGL_CLIENT_APIS);
@@ -337,17 +402,22 @@ WL_EGL_IMPORT
 			const char* version = eglQueryString(m_display, EGL_VERSION);
 			BX_TRACE("Version: %s", version); BX_UNUSED(version);
 
-			const char* extensions = eglQueryString(m_display, EGL_EXTENSIONS);
+			const char* extensionString = eglQueryString(m_display, EGL_EXTENSIONS);
+			const char* extensions = NULL != extensionString ? extensionString : "";
 			BX_TRACE("Supported EGL extensions:");
 			dumpExtensions(extensions);
 
-			if (BX_ENABLED(BGFX_CONFIG_RENDERER_OPENGL) )
+			const EGLenum api = BX_ENABLED(BGFX_CONFIG_RENDERER_OPENGL)
+				? EGL_OPENGL_API
+				: EGL_OPENGL_ES_API;
+			if (EGL_TRUE != eglBindAPI(api))
 			{
-				EGLBoolean ok = eglBindAPI(EGL_OPENGL_API);
-				BGFX_FATAL(ok, Fatal::UnableToInitialize, "Could not set API! error: %d", eglGetError());
+				fail("egl_bind_api", "eglBindAPI", eglGetError());
+				return;
 			}
+			m_boundApi = api != m_previousApi;
 
-			const bool isAngle = !bx::findIdentifierMatch(version, "ANGLE").isEmpty();
+			const bool isAngle = NULL != version && !bx::findIdentifierMatch(version, "ANGLE").isEmpty();
 
 			const bool hasEglAndroidRecordable = true
 				&& !isAngle // Extension reports it exist with ANGLE, but initialization with it fails.
@@ -369,7 +439,11 @@ WL_EGL_IMPORT
 
 			EGLint numConfigs = 0;
 			EGLConfig configs[256];
-			eglGetConfigs(m_display, configs, BX_COUNTOF(configs), &numConfigs);
+			if (EGL_TRUE != eglGetConfigs(m_display, configs, BX_COUNTOF(configs), &numConfigs))
+			{
+				numConfigs = 0;
+				eglGetError();
+			}
 
 			BX_TRACE("");
 			BX_TRACE("Number of EGL configs %d:", numConfigs);
@@ -402,7 +476,7 @@ WL_EGL_IMPORT
 
 			EGLint maxSamples = 0;
 
-			for (EGLint ii = 0; ii < numConfigs; ++ii)
+			for (EGLint ii = 0; ii < bx::min<EGLint>(numConfigs, BX_COUNTOF(configs)); ++ii)
 			{
 				char buffer[1024];
 				bx::StaticMemoryBlockWriter smbw(buffer, sizeof(buffer)-1);
@@ -411,7 +485,7 @@ WL_EGL_IMPORT
 
 				total += bx::write(&smbw, bx::ErrorAssert{}, "%3d: ", ii);
 
-				EGLint renderableTypeBits;
+				EGLint renderableTypeBits = 0;
 				eglGetConfigAttrib(m_display, configs[ii], EGL_RENDERABLE_TYPE, &renderableTypeBits);
 
 				total += bx::write(&smbw, bx::ErrorAssert{}, "[%c%c%c]"
@@ -420,7 +494,7 @@ WL_EGL_IMPORT
 					, renderableTypeBits & EGL_OPENGL_ES3_BIT_KHR ? 'x' : ' '
 					);
 
-				EGLint surfaceTypeBits;
+				EGLint surfaceTypeBits = 0;
 				eglGetConfigAttrib(m_display, configs[ii], EGL_SURFACE_TYPE, &surfaceTypeBits);
 
 				total += bx::write(&smbw, bx::ErrorAssert{}, ", [%c%c%c%c%c]"
@@ -431,13 +505,13 @@ WL_EGL_IMPORT
 					, surfaceTypeBits & EGL_WINDOW_BIT                  ? 'x' : ' '
 					);
 
-				EGLint samples;
+				EGLint samples = 0;
 				eglGetConfigAttrib(m_display, configs[ii], EGL_SAMPLES, &samples);
 				maxSamples = bx::max(maxSamples, samples);
 
 #define GET_CONFIG_ATTRIB(_attrib, _format) \
 	{ \
-		EGLint attribValue; \
+		EGLint attribValue = 0; \
 		eglGetConfigAttrib(m_display, configs[ii], _attrib, &attribValue); \
 		total += bx::write(&smbw, bx::ErrorAssert{}, _format, attribValue); \
 	}
@@ -463,6 +537,7 @@ WL_EGL_IMPORT
 				BX_TRACE("\t%s", buffer);
 			}
 
+			EGLint configError = EGL_SUCCESS;
 			for (uint32_t retry = 0; retry < 2; ++retry)
 			{
 				EGLint attrs[16*2 + 1];
@@ -511,11 +586,13 @@ WL_EGL_IMPORT
 					, BX_COUNTOF(attrs)
 					);
 
+				numConfigs = 0;
 				success = eglChooseConfig(m_display, attrs, &m_config, 1, &numConfigs);
 
 				if (!success
 				||  0 == numConfigs)
 				{
+					configError = success ? EGL_SUCCESS : eglGetError();
 					msaaSamples = 0;
 					continue;
 				}
@@ -523,7 +600,11 @@ WL_EGL_IMPORT
 				break;
 			}
 
-			BGFX_FATAL(0 != numConfigs, Fatal::UnableToInitialize, "eglChooseConfig");
+			if (!success || 0 == numConfigs)
+			{
+				fail("egl_config", "eglChooseConfig", configError);
+				return;
+			}
 
 			m_msaaContext = 1 < msaaSamples;
 
@@ -568,6 +649,11 @@ WL_EGL_IMPORT
 			if (g_platformData.type == NativeWindowHandleType::Wayland)
 			{
 				m_waylandEglDll = waylandEglOpen();
+				if (NULL == m_waylandEglDll)
+				{
+					destroy();
+					return;
+				}
 			}
 #	endif // BX_PLATFORM_LINUX
 
@@ -595,6 +681,11 @@ WL_EGL_IMPORT
 						, _resolution.width
 						, _resolution.height
 						);
+					if (NULL == m_eglWindow)
+					{
+						fail("egl_surface", "wl_egl_window_create", 0);
+						return;
+					}
 					nwh = (EGLNativeWindowType) m_eglWindow;
 				}
 #	endif // BX_PLATFORM_LINUX
@@ -602,9 +693,15 @@ WL_EGL_IMPORT
 				m_surface = eglCreateWindowSurface(m_display, m_config, nwh, NULL);
 			}
 
-			BGFX_FATAL(m_surface != EGL_NO_SURFACE, Fatal::UnableToInitialize, "Failed to create surface.");
+			if (EGL_NO_SURFACE == m_surface)
+			{
+				fail("egl_surface", headless ? "eglCreatePbufferSurface" : "eglCreateWindowSurface", eglGetError());
+				return;
+			}
 
-			const bool hasEglKhrCreateContext = !bx::findIdentifierMatch(extensions, "EGL_KHR_create_context").isEmpty();
+			const bool hasEglKhrCreateContext = major > 1 || (1 == major && minor >= 5)
+				|| !bx::findIdentifierMatch(extensions, "EGL_KHR_create_context").isEmpty();
+			EGLint contextError = EGL_SUCCESS;
 
 			for (uint32_t ii = 0; ii < 2; ++ii)
 			{
@@ -655,22 +752,49 @@ WL_EGL_IMPORT
 				{
 					break;
 				}
+				contextError = eglGetError();
 
 				BX_TRACE("Failed to create EGL context with EGL_CONTEXT_FLAGS_KHR (%08x). Retrying without it!", flags);
 			}
 
-			BGFX_FATAL(m_context != EGL_NO_CONTEXT, Fatal::UnableToInitialize, "Failed to create context.");
+			if (EGL_NO_CONTEXT == m_context)
+			{
+				fail("egl_context", "eglCreateContext", contextError);
+				return;
+			}
+			m_ownsContext = true;
 
 			success = eglMakeCurrent(m_display, m_surface, m_surface, m_context);
-			BGFX_FATAL(success, Fatal::UnableToInitialize, "Failed to set context.");
+			if (!success)
+			{
+				fail("egl_make_current", "eglMakeCurrent", eglGetError());
+				return;
+			}
 			m_current = NULL;
 
 			m_swapInterval = !!(_resolution.reset & BGFX_RESET_VSYNC) ? 1 : 0;
 			const int32_t intervalError = applySwapInterval();
-			BGFX_FATAL(EGL_SUCCESS == intervalError, Fatal::UnableToInitialize, "eglSwapInterval failed: 0x%x", intervalError);
+			if (EGL_SUCCESS != intervalError)
+			{
+				fail("egl_swap_interval", "eglSwapInterval", intervalError);
+				return;
+			}
+		}
+		else
+		{
+			m_context = (EGLContext)g_platformData.context;
+			if (m_context != eglGetCurrentContext())
+			{
+				fail("egl_make_current", "eglGetCurrentContext", eglGetError());
+				return;
+			}
 		}
 
-		import();
+		if (const char* missing = import(); NULL != missing)
+		{
+			fail("gl_symbols", missing, 0);
+			return;
+		}
 
 		g_internalData.context = m_context;
 	}
@@ -678,42 +802,93 @@ WL_EGL_IMPORT
 	void GlContext::destroy()
 	{
 		BX_TRACE("GLContext::destroy()");
-		if (NULL != m_display)
+		bool restorePreviousContext = false;
+		if (EGL_NO_DISPLAY != m_display
+		&&  (EGL_NO_SURFACE != m_surface || m_ownsContext) )
 		{
+			restorePreviousContext = m_ownsContext && m_context == eglGetCurrentContext();
 #	if BX_PLATFORM_LINUX
-			if (m_contextLost)
+			if (NULL != m_retiringSwapChain && m_retiringSwapChain->m_context == eglGetCurrentContext())
+			{
+				restorePreviousContext = true;
+			}
+#	endif
+			if (restorePreviousContext)
 			{
 				eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-				if (NULL != m_retiringSwapChain)
-				{
-					bx::deleteObject(g_allocator, m_retiringSwapChain);
-					m_retiringSwapChain = NULL;
-				}
-				eglDestroyContext(m_display, m_context);
-				eglDestroySurface(m_display, m_surface);
-			}
-			else
-#	endif
-			{
-				EGL_CHECK(eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) );
-				EGL_CHECK(eglDestroyContext(m_display, m_context) );
-				EGL_CHECK(eglDestroySurface(m_display, m_surface) );
 			}
 
 #	if BX_PLATFORM_LINUX
-			if (m_eglWindow)
+			if (NULL != m_retiringSwapChain)
 			{
-				wl_egl_window_destroy(m_eglWindow);
-				waylandEglClose(m_waylandEglDll);
-				m_waylandEglDll = NULL;
+				bx::deleteObject(g_allocator, m_retiringSwapChain);
+				m_retiringSwapChain = NULL;
 			}
 #	endif
-
-			EGL_CHECK(eglTerminate(m_display) );
-			m_context = NULL;
+			if (m_ownsContext)
+			{
+				eglDestroyContext(m_display, m_context);
+			}
+			if (EGL_NO_SURFACE != m_surface)
+			{
+				eglDestroySurface(m_display, m_surface);
+			}
 		}
 
-		EGL_CHECK(eglReleaseThread() );
+		if (m_boundApi && EGL_NONE != m_previousApi)
+		{
+			eglBindAPI(m_previousApi);
+		}
+		if (restorePreviousContext && EGL_NO_CONTEXT != m_previousContext)
+		{
+			eglMakeCurrent(m_previousDisplay, m_previousDraw, m_previousRead, m_previousContext);
+		}
+
+#	if BX_PLATFORM_LINUX
+		if (NULL != m_eglWindow)
+		{
+			wl_egl_window_destroy(m_eglWindow);
+			m_eglWindow = NULL;
+		}
+		if (NULL != m_waylandEglDll)
+		{
+			waylandEglClose(m_waylandEglDll);
+			m_waylandEglDll = NULL;
+		}
+#	endif
+
+		if (m_ownsDisplay)
+		{
+			eglTerminate(m_display);
+		}
+		if (g_internalData.context == m_context)
+		{
+			g_internalData.context = NULL;
+		}
+		m_context = EGL_NO_CONTEXT;
+		m_surface = EGL_NO_SURFACE;
+		m_display = EGL_NO_DISPLAY;
+		m_config = NULL;
+		m_current = NULL;
+		m_previousDisplay = EGL_NO_DISPLAY;
+		m_previousDraw = EGL_NO_SURFACE;
+		m_previousRead = EGL_NO_SURFACE;
+		m_previousContext = EGL_NO_CONTEXT;
+		m_previousApi = EGL_NONE;
+		m_ownsDisplay = false;
+		m_ownsContext = false;
+		m_boundApi = false;
+		m_msaaContext = false;
+		m_swapInterval = 0;
+
+		if (NULL != m_glDll)
+		{
+			bx::dlclose(m_glDll);
+			m_glDll = NULL;
+		}
+#	define GL_EXTENSION(_optional, _proto, _func, _import) _func = NULL
+#	include "glimports.h"
+#	undef GL_EXTENSION
 		eglClose(m_eglDll);
 		m_eglDll = NULL;
 
@@ -803,7 +978,7 @@ WL_EGL_IMPORT
 
 	uint64_t GlContext::getCaps() const
 	{
-		return BX_ENABLED(0
+		return m_ownsContext && BX_ENABLED(0
 			| BX_PLATFORM_LINUX
 			| BX_PLATFORM_WINDOWS
 			| BX_PLATFORM_ANDROID
@@ -956,9 +1131,10 @@ WL_EGL_IMPORT
 	}
 
 #if BX_PLATFORM_LINUX
-	void GlContext::abandon()
+	void GlContext::abandon(uint32_t _fault)
 	{
 		m_contextLost = true;
+		m_contextLossFault = _fault;
 		m_current = NULL;
 	}
 	int32_t GlContext::swapStatus(SwapChainGL* _swapChain, const char** _operation)
@@ -1005,7 +1181,7 @@ WL_EGL_IMPORT
 	}
 #endif
 
-	void GlContext::import()
+	const char* GlContext::import()
 	{
 		BX_TRACE("Import:");
 
@@ -1024,18 +1200,25 @@ WL_EGL_IMPORT
 #			endif // BGFX_CONFIG_RENDERER_OPENGL
 #		endif
 
-		void* lib = bx::dlopen(LIBRARY_NAME);
+		m_glDll = bx::dlopen(LIBRARY_NAME);
 
 #		define GL_EXTENSION(_optional, _proto, _func, _import)                           \
 			{                                                                            \
 				if (NULL == _func)                                                       \
 				{                                                                        \
-					_func = bx::dlsym<_proto>(lib, #_import);                            \
+					if (NULL != m_glDll)                                                \
+					{                                                                    \
+						_func = bx::dlsym<_proto>(m_glDll, #_import);                    \
+					}                                                                    \
+					if (NULL == _func && !_optional)                                    \
+					{                                                                    \
+						_func = reinterpret_cast<_proto>(eglGetProcAddress(#_import));  \
+					}                                                                    \
 					BX_TRACE("\t%p " #_func " (" #_import ")", _func);                   \
-					BGFX_FATAL(_optional || NULL != _func                                \
-						, Fatal::UnableToInitialize                                      \
-						, "Failed to create OpenGLES context. eglGetProcAddress(\"%s\")" \
-						, #_import);                                                     \
+					if (!_optional && NULL == _func)                                    \
+					{                                                                    \
+						return #_import;                                                 \
+					}                                                                    \
 				}                                                                        \
 			}
 #	else
@@ -1045,10 +1228,10 @@ WL_EGL_IMPORT
 				{                                                                        \
 					_func = reinterpret_cast<_proto>(eglGetProcAddress(#_import) );      \
 					BX_TRACE("\t%p " #_func " (" #_import ")", _func);                   \
-					BGFX_FATAL(_optional || NULL != _func                                \
-						, Fatal::UnableToInitialize                                      \
-						, "Failed to create OpenGLES context. eglGetProcAddress(\"%s\")" \
-						, #_import);                                                     \
+					if (!_optional && NULL == _func)                                    \
+					{                                                                    \
+						return #_import;                                                 \
+					}                                                                    \
 				}                                                                        \
 			}
 
@@ -1057,6 +1240,7 @@ WL_EGL_IMPORT
 #	include "glimports.h"
 
 #	undef GL_EXTENSION
+		return NULL;
 	}
 
 } /* namespace gl */ } // namespace bgfx

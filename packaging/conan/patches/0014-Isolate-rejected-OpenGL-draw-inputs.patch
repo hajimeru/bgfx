@@ -1,0 +1,479 @@
+diff --git a/src/bgfx.cpp b/src/bgfx.cpp
+--- a/src/bgfx.cpp
++++ b/src/bgfx.cpp
+@@ -1615,6 +1615,14 @@
+ 
+ 	void EncoderImpl::submit(ViewId _id, ProgramHandle _program, OcclusionQueryHandle _occlusionQuery, uint32_t _depth, uint8_t _flags)
+ 	{
++#if BX_PLATFORM_LINUX
++		if (m_rejectedDrawInput)
++		{
++			discard(BGFX_DISCARD_ALL);
++			++m_numDropped;
++			return;
++		}
++#endif
+ 		if (BX_ENABLED(BGFX_CONFIG_DEBUG_UNIFORM)
+ 		&& (_flags & BGFX_DISCARD_STATE))
+ 		{
+@@ -1724,6 +1732,14 @@
+ 
+ 	void EncoderImpl::dispatch(ViewId _id, ProgramHandle _handle, uint32_t _numX, uint32_t _numY, uint32_t _numZ, uint8_t _flags)
+ 	{
++#if BX_PLATFORM_LINUX
++		if (m_rejectedDrawInput)
++		{
++			discard(BGFX_DISCARD_ALL);
++			++m_numDropped;
++			return;
++		}
++#endif
+ 		if (BX_ENABLED(BGFX_CONFIG_DEBUG_UNIFORM) )
+ 		{
+ 			m_uniformSet.clear();
+@@ -4999,7 +5015,29 @@
+ 
+ 	void Encoder::setUniform(UniformHandle _handle, const void* _value, uint16_t _num)
+ 	{
+-		BGFX_CHECK_HANDLE("setUniform", s_ctx->m_uniformHandle, _handle);
++#if BX_PLATFORM_LINUX
++		if (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
++		{
++			if (_handle.idx >= s_ctx->m_uniformHandle.getMaxHandles()
++			|| !s_ctx->m_uniformHandle.isValid(_handle.idx)
++			|| 0 == s_ctx->m_uniformRef[_handle.idx].m_refCount)
++			{
++				BGFX_ENCODER(m_rejectedDrawInput = true);
++				static thread_local uint32_t lastFrame = UINT32_MAX;
++				const uint32_t frame = BGFX_ENCODER(m_frame->m_frameNum);
++				if (UINT32_MAX == lastFrame || frame - lastFrame >= 120)
++				{
++					bgfx::trace(__FILE__, uint16_t(__LINE__), "BGFX input-validation operation=setUniform action=skip-draw reason=invalid-handle handle=%u frame=%u\n", _handle.idx, frame);
++					lastFrame = frame;
++				}
++				return;
++			}
++		}
++		else
++#endif
++		{
++			BGFX_CHECK_HANDLE("setUniform", s_ctx->m_uniformHandle, _handle);
++		}
+ 		const UniformRef& uniform = s_ctx->m_uniformRef[_handle.idx];
+ 		BX_ASSERT(uniform.m_freq == UniformFreq::Draw, "Setting uniform per draw call, but uniform is created with different bgfx::UniformFreq::Enum!");
+ 		BX_ASSERT(isValid(_handle) && 0 < uniform.m_refCount, "Setting invalid uniform (handle %3d)!", _handle.idx);
+@@ -6088,9 +6126,37 @@
+ 		return err.isOk();
+ 	}
+ 
++	static bool validTextureFormat(TextureFormat::Enum _format)
++	{
++		return uint32_t(_format) < TextureFormat::Count
++			&& TextureFormat::Unknown != _format && TextureFormat::UnknownDepth != _format;
++	}
++
++	static bool rejectInvalidTextureFormat(TextureFormat::Enum _format, const Memory* _memory)
++	{
++		if (validTextureFormat(_format))
++		{
++			return false;
++		}
++		static thread_local uint32_t lastFrame = UINT32_MAX;
++		const uint32_t frame = NULL != s_ctx ? s_ctx->m_submit->m_frameNum : 0;
++		if (UINT32_MAX == lastFrame || frame - lastFrame >= 120)
++		{
++			bgfx::trace(__FILE__, uint16_t(__LINE__), "BGFX input-validation operation=createTexture action=reject format=%u frame=%u\n", uint32_t(_format), frame);
++			lastFrame = frame;
++		}
++		if (NULL != _memory)
++		{
++			release(_memory);
++		}
++		return true;
++	}
++
+ 	static void isTextureValid(uint16_t _width, uint16_t _height, uint16_t _depth, bool _cubeMap, uint16_t _numLayers, TextureFormat::Enum _format, uint64_t _flags, bx::Error* _err)
+ 	{
+ 		BX_ERROR_SCOPE(_err, "Texture validation");
++		BGFX_ERROR_CHECK(validTextureFormat(_format), _err, BGFX_ERROR_TEXTURE_VALIDATION,
++			"Invalid texture format.", "Texture format value: %u.", uint32_t(_format));
+ 
+ 		const bool is3DTexture = 1 < _depth;
+ 
+@@ -6465,6 +6531,10 @@
+ 		, uint32_t _sourceSize = 0
+ 		)
+ 	{
++		if (rejectInvalidTextureFormat(_format, _mem))
++		{
++			return BGFX_INVALID_HANDLE;
++		}
+ 		if (BackbufferRatio::Count != _ratio)
+ 		{
+ 			_width  = uint16_t(s_ctx->m_init.resolution.width);
+@@ -6576,6 +6646,10 @@
+ 
+ 	TextureHandle createTexture3D(uint16_t _width, uint16_t _height, uint16_t _depth, bool _hasMips, TextureFormat::Enum _format, uint64_t _flags, const Memory* _mem, uint64_t _external)
+ 	{
++		if (rejectInvalidTextureFormat(_format, _mem))
++		{
++			return BGFX_INVALID_HANDLE;
++		}
+ 		BX_ASSERT(false
+ 			|| 0 == _external
+ 			|| 0 != (g_caps.supported & BGFX_CAPS_TEXTURE_EXTERNAL)
+@@ -6627,6 +6701,10 @@
+ 
+ 	TextureHandle createTextureCube(uint16_t _size, bool _hasMips, uint16_t _numLayers, TextureFormat::Enum _format, uint64_t _flags, const Memory* _mem, uint64_t _external)
+ 	{
++		if (rejectInvalidTextureFormat(_format, _mem))
++		{
++			return BGFX_INVALID_HANDLE;
++		}
+ 		BX_ASSERT(false
+ 			|| 0 == _external
+ 			|| 0 != (g_caps.supported & BGFX_CAPS_TEXTURE_EXTERNAL)
+diff --git a/src/bgfx_p.h b/src/bgfx_p.h
+--- a/src/bgfx_p.h
++++ b/src/bgfx_p.h
+@@ -3497,6 +3497,9 @@
+ 
+ 			m_key.reset();
+ 			m_discard = false;
++#if BX_PLATFORM_LINUX
++			m_rejectedDrawInput = false;
++#endif
+ 			m_draw.clear(BGFX_DISCARD_ALL);
+ 			m_compute.clear(BGFX_DISCARD_ALL);
+ 			m_bind.clear(BGFX_DISCARD_ALL);
+@@ -3505,6 +3508,9 @@
+ 		void begin(Frame* _frame, uint8_t _idx)
+ 		{
+ 			m_frame = _frame;
++#if BX_PLATFORM_LINUX
++			m_rejectedDrawInput = false;
++#endif
+ 
+ 			m_cpuTimeBegin = bx::getHPCounter();
+ 
+@@ -3921,6 +3927,12 @@
+ 			}
+ 
+ 			m_discard = false;
++#if BX_PLATFORM_LINUX
++			if (_flags & BGFX_DISCARD_STATE)
++			{
++				m_rejectedDrawInput = false;
++			}
++#endif
+ 			m_draw.clear(_flags);
+ 			m_compute.clear(_flags);
+ 			clearBind(_flags);
+@@ -3979,6 +3991,9 @@
+ 		uint32_t m_numVertices[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+ 		uint8_t  m_uniformIdx;
+ 		bool     m_discard;
++#if BX_PLATFORM_LINUX
++		bool     m_rejectedDrawInput;
++#endif
+ 
+ 		typedef stl::unordered_set<uint16_t> HandleSet;
+ 		HandleSet m_uniformSet;
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -93,6 +93,9 @@
+ 			m_fbo = _fbo;
+ 			m_vao = _vao;
+ 			m_fault = 0;
++			m_drawSetup = false;
++			m_rejectedSetup = false;
++			m_acceptedDraw = false;
+ 			s_eglFaultScope = this;
+ 			recordEglGlState(_stage, _glctx.currentContext(), m_expected, m_fbo);
+ 			const GLenum pending = glGetError();
+@@ -115,13 +118,18 @@
+ 
+ 		void fail(const char* _file, uint16_t _line, const char* _call, GLenum _error, const char* _origin, bool _isStatus = false)
+ 		{
+-			if (isEglGlStrict() || (!_isStatus && GL_INVALID_OPERATION != _error) )
++			const bool ordinaryError = GL_INVALID_OPERATION == _error || GL_INVALID_ENUM == _error;
++			if (isEglGlStrict() || (!_isStatus && !ordinaryError) )
+ 			{
+ 				bgfx::fatal(_file, _line, Fatal::DebugCheck, "%s; GL error 0x%x: %s", _call, _error, glEnumName(_error) );
+ 				return;
+ 			}
+ 
+ 			void* actual = m_glctx->currentContext();
++			// These calls can be retried with fresh bindings before any draw is issued.
++			m_rejectedSetup = m_drawSetup && !_isStatus && ordinaryError
++				&& NULL != actual && m_expected == actual && 0 == bx::strCmp(_origin, "call")
++				&& (0 == bx::strCmp(_call, "glUniform", 9) || 0 == bx::strCmp(_call, "glBindTexture(", 14));
+ 			EglGlFaultRecord* match = NULL;
+ 			for (EglGlFaultRecord& previous : s_eglFaultRecords)
+ 			{
+@@ -175,6 +183,9 @@
+ 		uint16_t m_window = UINT16_MAX;
+ 		GLuint m_fbo = 0;
+ 		GLuint m_vao = 0;
++		bool m_drawSetup = false;
++		bool m_rejectedSetup = false;
++		bool m_acceptedDraw = false;
+ 	};
+ 
+ 	static int32_t eglDiagnosticSelection(const char* _name)
+@@ -4463,6 +4474,9 @@
+ 
+ 		void destroyUniform(UniformHandle _handle) override
+ 		{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			clearEglRejectedUniform(_handle.idx, UINT32_MAX);
++#endif
+ 			bx::free(g_allocator, m_uniforms[_handle.idx]);
+ 			m_uniforms[_handle.idx] = NULL;
+ 			m_uniformReg.remove(_handle);
+@@ -4602,6 +4616,12 @@
+ 
+ 		void updateUniform(uint16_t _loc, const void* _data, uint32_t _size) override
+ 		{
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++			if (0 != m_eglRejectedUniformCount)
++			{
++				clearEglRejectedUniform(_loc, _size);
++			}
++#endif
+ 			bx::memCopy(m_uniforms[_loc], _data, _size);
+ 		}
+ 
+@@ -5034,6 +5054,64 @@
+ 		static bool pending(Handle _h)
+ 		{
+ 			return kInvalidHandle != _h.idx && eglIsResourcePending(_h);
++		}
++
++		void clearEglRejectedUniform(uint16_t _handle, uint32_t _size)
++		{
++			EglRejectedUniform& value = m_eglRejectedUniforms[_handle];
++			if (0 != value.fault && _size >= value.size)
++			{
++				--m_eglRejectedUniformCount;
++				value = {};
++			}
++		}
++
++		template <typename ItemT>
++		void rejectEglItemUniforms(const ItemT& _item, Frame* _frame, uint32_t _fault)
++		{
++			UniformBuffer* uniforms = _frame->m_uniformBuffer[_item.m_uniformIdx];
++			uniforms->reset(_item.m_uniformBegin);
++			while (uniforms->getPos() < _item.m_uniformEnd)
++			{
++				const uint32_t opcode = uniforms->read();
++				if (UniformType::End == opcode) break;
++				uint8_t type;
++				uint16_t loc, num, copy;
++				UniformBuffer::decodeOpcode(opcode, type, loc, num, copy);
++				const uint32_t size = g_uniformTypeSize[type] * num;
++				if (type < UniformType::Count)
++				{
++					EglRejectedUniform& value = m_eglRejectedUniforms[loc];
++					if (0 == value.fault) ++m_eglRejectedUniformCount;
++					value = { _fault, bx::max(value.size, size) };
++				}
++				uniforms->read(size);
++			}
++		}
++
++		uint32_t eglRejectedProgramUniform(ProgramHandle _program) const
++		{
++			UniformBuffer* constants = m_program[_program.idx].m_constantBuffer;
++			if (NULL == constants) return 0;
++			constants->reset();
++			for (uint32_t op = constants->read(); UniformType::End != op; op = constants->read())
++			{
++				uint8_t type;
++				uint16_t ignore, num, copy;
++				UniformBuffer::decodeOpcode(op, type, ignore, num, copy);
++				if (copy)
++				{
++					constants->read(g_uniformTypeSize[type] * num);
++				}
++				else
++				{
++					UniformHandle handle;
++					bx::memCopy(&handle, constants->read(sizeof(handle)), sizeof(handle));
++					if (uint32_t fault = m_eglRejectedUniforms[handle.idx].fault; 0 != fault) return fault;
++				}
++				constants->read(); // GL uniform location.
++			}
++			return 0;
+ 		}
+ 
+ 		bool eglPendingItem(const RenderItem& item, bool compute, ProgramHandle program, const RenderBind& bindings, Frame* frame) const
+@@ -5193,6 +5271,21 @@
+ 			const bool hadScope = s_eglFaultScope == &m_eglViewFault;
+ 			const uint32_t fault = m_eglViewFault.finish();
+ 			FrameBufferGL* fb = hadScope && isValid(m_fbh) ? &m_frameBuffers[m_fbh.idx] : NULL;
++			if (hadScope && 0 == fault && m_eglViewFault.m_acceptedDraw)
++			{
++				EglDrawRecovery& recovery = m_eglDrawRecovery[m_eglView];
++				if (0 != recovery.fault && m_eglFrameNum != recovery.frame
++				&&  m_eglViewFault.m_window == recovery.window
++				&&  m_eglViewFault.m_generation == recovery.generation)
++				{
++					if (m_eglDrawRecoveryTrace[m_eglView].shouldTrace(recovery.fault, m_eglFrameNum))
++					{
++						bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=resume-view-draws view=%u frame=%u window=%u window_generation=%u\n"
++							, recovery.fault, m_eglView, m_eglFrameNum, recovery.window, recovery.generation);
++					}
++					recovery = {};
++				}
++			}
+ 			if (NULL != fb && NULL == fb->m_swapChain && (0 != fault || m_eglViewClearedColor) )
+ 			{
+ 				setEglFramebufferContentFault(*fb, fault);
+@@ -6361,6 +6454,13 @@
+ 		int32_t m_eglMainBindLoggedError = EGL_SUCCESS;
+ 		EglFaultTraceStamp m_eglFrameDropTrace;
+ 		EglFaultTraceStamp m_eglViewDependencyTrace[BGFX_CONFIG_MAX_VIEWS];
++		EglFaultTraceStamp m_eglDrawSetupTrace[BGFX_CONFIG_MAX_VIEWS];
++		EglFaultTraceStamp m_eglDrawRecoveryTrace[BGFX_CONFIG_MAX_VIEWS];
++		struct EglDrawRecovery { uint32_t fault; uint32_t frame; uint32_t generation; uint16_t window; };
++		EglDrawRecovery m_eglDrawRecovery[BGFX_CONFIG_MAX_VIEWS] = {};
++		struct EglRejectedUniform { uint32_t fault; uint32_t size; };
++		EglRejectedUniform m_eglRejectedUniforms[BGFX_CONFIG_MAX_UNIFORMS] = {};
++		uint16_t m_eglRejectedUniformCount = 0;
+ 		void* m_eglVaoContext = NULL;
+ 		uint32_t m_eglFrameNum = 0;
+ 		uint32_t m_eglNextWindowGeneration = 0;
+@@ -7995,6 +8095,12 @@
+ 
+ 		GL_CHECK(glActiveTexture(GL_TEXTURE0+_stage) );
+ 		GL_CHECK(glBindTexture(target, id) );
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++		if (!allowEglGlCall())
++		{
++			return;
++		}
++#endif
+ 
+ 		m_depthStencilTexturing |= 0 != (flags & BGFX_SAMPLER_SAMPLE_STENCIL);
+ 
+@@ -10399,6 +10505,22 @@
+ 						{
+ 							bool constantsChanged = compute.m_uniformBegin < compute.m_uniformEnd;
+ 							rendererUpdateUniforms(this, _render->m_uniformBuffer[compute.m_uniformIdx], compute.m_uniformBegin, compute.m_uniformEnd);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++							if (0 != m_eglRejectedUniformCount)
++							{
++								if (const uint32_t fault = eglRejectedProgramUniform(key.m_program); 0 != fault)
++								{
++									rejectEglItemUniforms(compute, _render, fault);
++									eglSkipWrites(renderBind, fault);
++									if (m_eglViewDependencyTrace[view].shouldTrace(fault, m_eglFrameNum))
++									{
++										bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-uniform-dependent-dispatch view=%u frame=%u window=%u\n"
++											, fault, view, m_eglFrameNum, m_fbh.idx);
++									}
++									continue;
++								}
++							}
++#endif
+ 
+ 							if (constantsChanged
+ 							&&  NULL != program.m_constantBuffer)
+@@ -10842,6 +10964,23 @@
+ 				bool constantsChanged = draw.m_uniformBegin < draw.m_uniformEnd;
+ 				bool bindAttribs = false;
+ 				rendererUpdateUniforms(this, _render->m_uniformBuffer[draw.m_uniformIdx], draw.m_uniformBegin, draw.m_uniformEnd);
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++				if (0 != m_eglRejectedUniformCount && isValid(key.m_program))
++				{
++					if (const uint32_t fault = eglRejectedProgramUniform(key.m_program); 0 != fault)
++					{
++						rejectEglItemUniforms(draw, _render, fault);
++						eglSkipWrites(renderBind, fault);
++						if (hasOcclusionQuery) m_occlusionQuery.fail(_render, draw.m_occlusionQuery);
++						if (m_eglViewDependencyTrace[view].shouldTrace(fault, m_eglFrameNum))
++						{
++							bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-uniform-dependent-draw view=%u frame=%u window=%u\n"
++								, fault, view, m_eglFrameNum, m_fbh.idx);
++						}
++						continue;
++					}
++				}
++#endif
+ 
+ 				if (key.m_program.idx != currentProgram.idx)
+ 				{
+@@ -10860,6 +10999,9 @@
+ 				if (isValid(currentProgram) )
+ 				{
+ 					ProgramGL& program = m_program[currentProgram.idx];
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++					m_eglViewFault.m_drawSetup = true;
++#endif
+ 
+ 					if (constantsChanged
+ 					&&  NULL != program.m_constantBuffer)
+@@ -10960,6 +11102,32 @@
+ 						}
+ 					}
+ 
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++					m_eglViewFault.m_drawSetup = false;
++					if (m_eglViewFault.m_rejectedSetup)
++					{
++						const uint32_t fault = m_eglViewFault.m_fault;
++						m_eglViewFault.m_rejectedSetup = false;
++						m_eglViewFault.m_fault = 0;
++						rejectEglItemUniforms(draw, _render, fault);
++						eglSkipWrites(renderBind, fault);
++						m_eglDrawRecovery[view] = { fault, m_eglFrameNum, m_eglViewFault.m_generation, m_eglViewFault.m_window };
++						m_uniformStateCache.invalidateValues();
++						currentProgram = BGFX_INVALID_HANDLE;
++						currentBind.clear(BGFX_DISCARD_BINDINGS);
++						if (hasOcclusionQuery)
++						{
++							m_occlusionQuery.fail(_render, draw.m_occlusionQuery);
++						}
++						if (m_eglDrawSetupTrace[view].shouldTrace(fault, m_eglFrameNum))
++						{
++							bgfx::trace(__FILE__, uint16_t(__LINE__), "EGL GL fault #%u action=skip-draw view=%u frame=%u window=%u cache=invalidated\n"
++								, fault, view, m_eglFrameNum, m_fbh.idx);
++						}
++						continue;
++					}
++#endif
++
+ 					{
+ 						if (UINT32_MAX != draw.m_streamMask)
+ 						{
+@@ -11253,6 +11421,9 @@
+ #endif
+ 						}
+ 
++#if BGFX_USE_EGL && BX_PLATFORM_LINUX
++						m_eglViewFault.m_acceptedDraw |= 0 != (numPrimsSubmitted | numDrawIndirect);
++#endif
+ 						statsNumPrimsSubmitted[primIndex] += numPrimsSubmitted;
+ 						statsNumPrimsRendered[primIndex]  += numPrimsRendered;
+ 						statsNumInstances[primIndex]      += numInstances;
+diff --git a/src/renderer_gl.h b/src/renderer_gl.h
+--- a/src/renderer_gl.h
++++ b/src/renderer_gl.h
+@@ -1346,6 +1346,14 @@
+ 			}
+ 		}
+ 
++		void invalidateValues()
++		{
++			m_uniformiCacheMap.clear();
++			m_uniformf4CacheMap.clear();
++			m_uniformf3x3CacheMap.clear();
++			m_uniformf4x4CacheMap.clear();
++		}
++
+ 	private:
+ 		GLuint m_currentProgram;
+ 

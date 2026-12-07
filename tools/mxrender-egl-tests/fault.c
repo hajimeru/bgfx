@@ -23,6 +23,15 @@ static PFNGLBINDFRAMEBUFFERPROC bind_framebuffer;
 static PFNGLDRAWARRAYSPROC draw_arrays;
 static PFNGLDRAWARRAYSINSTANCEDPROC draw_arrays_instanced;
 static PFNGLREADPIXELSPROC read_pixels;
+static PFNGLCLEARPROC clear_buffers;
+static PFNGLCHECKFRAMEBUFFERSTATUSPROC check_framebuffer;
+static PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC msaa_storage;
+static PFNGLTEXIMAGE2DPROC tex_image_2d;
+static PFNGLGENTEXTURESPROC gen_textures;
+static PFNGLTEXSUBIMAGE2DPROC tex_sub_image_2d;
+static PFNGLGETERRORPROC get_gl_error;
+static GLenum simulated_gl_error;
+static int texture_read_lost;
 static PFNGLGETTEXIMAGEPROC get_tex_image;
 static PFNGLBLITFRAMEBUFFERPROC blit_framebuffer;
 static PFNGLGENFRAMEBUFFERSPROC gen_framebuffers;
@@ -79,7 +88,7 @@ static uintptr_t window_for(EGLSurface surface)
     return 0;
 }
 
-static int inject(const char* operation, int window_required)
+static int select_fault(const char* operation, int window_required)
 {
     const char* selected = getenv("MXR_EGL_TEST_FAULT");
     if (armed_frame <= 0 || !selected || strcmp(selected, operation)) return 0;
@@ -88,12 +97,44 @@ static int inject(const char* operation, int window_required)
     const char* repeat_frames = getenv("MXR_EGL_TEST_REPEAT_FRAMES");
     if (previous_failure == armed_frame || armed_frame > (repeat_frames ? atoi(repeat_frames) : 5)) return 0;
     previous_failure = armed_frame;
-    // An unknown framebuffer name generates GL_INVALID_OPERATION in core GL.
-    // The failed bind leaves the previous state intact. BGFX owns glGetError().
-    bind_framebuffer(GL_FRAMEBUFFER, UINT32_MAX);
+    return 1;
+}
+
+static void log_fault(const char* operation)
+{
     fprintf(stderr, "FAULT injected operation=%s frame=%d window=%lu context=%p\n",
             operation, armed_frame, (unsigned long)target_window, eglGetCurrentContext());
+}
+
+static int inject(const char* operation, int window_required)
+{
+    if (!select_fault(operation, window_required)) return 0;
+    // The failed bind leaves the previous state intact. BGFX owns glGetError().
+    bind_framebuffer(GL_FRAMEBUFFER, UINT32_MAX);
+    log_fault(operation);
     return 1;
+}
+
+struct incomplete_fbo { GLenum target; GLint previous; GLuint empty; };
+
+static int begin_incomplete_fbo(const char* operation, int window_required,
+                                GLenum target, struct incomplete_fbo* binding)
+{
+    if (!getenv("MXR_EGL_TEST_INCOMPLETE_FBO") || !select_fault(operation, window_required)) return 0;
+    PFNGLGETINTEGERVPROC get_integer = (PFNGLGETINTEGERVPROC)eglGetProcAddress("glGetIntegerv");
+    binding->target = target;
+    get_integer(target == GL_DRAW_FRAMEBUFFER ? GL_DRAW_FRAMEBUFFER_BINDING : GL_READ_FRAMEBUFFER_BINDING,
+                &binding->previous);
+    gen_framebuffers(1, &binding->empty);
+    bind_framebuffer(target, binding->empty);
+    log_fault(operation);
+    return 1;
+}
+
+static void end_incomplete_fbo(const struct incomplete_fbo* binding)
+{
+    bind_framebuffer(binding->target, (GLuint)binding->previous);
+    delete_framebuffers(1, &binding->empty);
 }
 
 static EGLSurface tracked_surface(EGLDisplay display, EGLConfig config, EGLNativeWindowType window,
@@ -237,17 +278,112 @@ static EGLBoolean tracked_interval(EGLDisplay display, EGLint value)
 
 static void fault_bind(GLenum target, GLuint framebuffer)
 {
+    if (texture_read_lost)
+        fprintf(stderr, "FAULT glBindFramebuffer after readback context loss\n");
     if (!inject("bind", 1) && (0 == framebuffer || !inject("rtt", 1))) bind_framebuffer(target, framebuffer);
 }
 
 static void fault_draw(GLenum mode, GLint first, GLsizei count)
 {
-    if (!inject("draw", 1)) draw_arrays(mode, first, count);
+    struct incomplete_fbo binding;
+    if (begin_incomplete_fbo("draw", 1, GL_DRAW_FRAMEBUFFER, &binding))
+    {
+        draw_arrays(mode, first, count);
+        end_incomplete_fbo(&binding);
+    }
+    else if (!inject("draw", 1)) draw_arrays(mode, first, count);
 }
 
 static void fault_draw_instanced(GLenum mode, GLint first, GLsizei count, GLsizei instances)
 {
-    if (!inject("draw", 1) && !inject("main", 0)) draw_arrays_instanced(mode, first, count, instances);
+    if (select_fault("lost-gl", 1))
+    {
+        simulated_gl_error = GL_CONTEXT_LOST;
+        log_fault("lost-gl");
+        return;
+    }
+    struct incomplete_fbo binding;
+    if (begin_incomplete_fbo("draw", 1, GL_DRAW_FRAMEBUFFER, &binding))
+    {
+        draw_arrays_instanced(mode, first, count, instances);
+        end_incomplete_fbo(&binding);
+    }
+    else if (!inject("draw", 1) && !inject("main", 0)) draw_arrays_instanced(mode, first, count, instances);
+}
+
+static GLenum fault_gl_error(void)
+{
+    if (GL_NO_ERROR == simulated_gl_error) return get_gl_error();
+    const GLenum result = simulated_gl_error;
+    simulated_gl_error = GL_NO_ERROR;
+    return result;
+}
+
+static void fault_clear(GLbitfield mask)
+{
+    struct incomplete_fbo binding;
+    const int inject_clear = begin_incomplete_fbo("clear", 1, GL_DRAW_FRAMEBUFFER, &binding);
+    clear_buffers(mask);
+    if (inject_clear) end_incomplete_fbo(&binding);
+}
+
+static GLenum fault_framebuffer_status(GLenum target)
+{
+    struct incomplete_fbo binding;
+    if (!begin_incomplete_fbo("status", 0, GL_DRAW_FRAMEBUFFER, &binding)
+        && !begin_incomplete_fbo("refresh", 0, GL_DRAW_FRAMEBUFFER, &binding)
+        && !begin_incomplete_fbo("msaa-status", 0, GL_DRAW_FRAMEBUFFER, &binding))
+        return check_framebuffer(target);
+    const GLenum status = check_framebuffer(GL_DRAW_FRAMEBUFFER);
+    end_incomplete_fbo(&binding);
+    return status;
+}
+
+static void fault_msaa_storage(GLenum target, GLsizei samples, GLenum format, GLsizei width, GLsizei height)
+{
+    if (select_fault("msaa-storage", 0))
+    {
+        msaa_storage(target, samples, format, -1, height);
+        log_fault("msaa-storage");
+        return;
+    }
+    msaa_storage(target, samples, format, width, height);
+}
+
+static void fault_tex_image_2d(GLenum target, GLint level, GLint internal_format,
+                               GLsizei width, GLsizei height, GLint border,
+                               GLenum format, GLenum type, const void* pixels)
+{
+    if (select_fault("texture-storage", 0))
+    {
+        tex_image_2d(target, level, internal_format, -1, height, border, format, type, NULL);
+        log_fault("texture-storage");
+        return;
+    }
+    tex_image_2d(target, level, internal_format, width, height, border, format, type, pixels);
+}
+
+static void fault_gen_textures(GLsizei count, GLuint* textures)
+{
+    if (select_fault("texture-name", 0))
+    {
+        gen_textures(-1, textures);
+        log_fault("texture-name");
+        return;
+    }
+    gen_textures(count, textures);
+}
+
+static void fault_tex_sub_image_2d(GLenum target, GLint level, GLint x, GLint y,
+                                   GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels)
+{
+    if (select_fault("texture-update", 0))
+    {
+        tex_sub_image_2d(target, level, x, y, -1, height, format, type, pixels);
+        log_fault("texture-update");
+        return;
+    }
+    tex_sub_image_2d(target, level, x, y, width, height, format, type, pixels);
 }
 
 static void fault_read(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* data)
@@ -256,18 +392,37 @@ static void fault_read(GLint x, GLint y, GLsizei width, GLsizei height, GLenum f
     if (armed_frame == 1 && operation && !strcmp(operation, "mainshot")
         && 0 != window_for(eglGetCurrentSurface(EGL_DRAW)) && target_window != window_for(eglGetCurrentSurface(EGL_DRAW)))
         main_screenshot_read = 1;
-    if (!inject("read", 1)) read_pixels(x, y, width, height, format, type, data);
+    struct incomplete_fbo binding;
+    if (begin_incomplete_fbo("read", 1, GL_READ_FRAMEBUFFER, &binding))
+    {
+        read_pixels(x, y, width, height, format, type, data);
+        end_incomplete_fbo(&binding);
+    }
+    else if (!inject("read", 1)) read_pixels(x, y, width, height, format, type, data);
 }
 
 static void fault_download(GLenum target, GLint level, GLenum format, GLenum type, void* data)
 {
+    if (select_fault("lost-readback", 0))
+    {
+        simulated_gl_error = GL_CONTEXT_LOST;
+        texture_read_lost = 1;
+        log_fault("lost-readback");
+        return;
+    }
     if (!inject("download", 0)) get_tex_image(target, level, format, type, data);
 }
 
 static void fault_resolve(GLint x0, GLint y0, GLint x1, GLint y1,
                           GLint u0, GLint v0, GLint u1, GLint v1, GLbitfield mask, GLenum filter)
 {
-    if (!inject("resolve", 0)) blit_framebuffer(x0, y0, x1, y1, u0, v0, u1, v1, mask, filter);
+    struct incomplete_fbo binding;
+    if (begin_incomplete_fbo("resolve", 0, GL_READ_FRAMEBUFFER, &binding))
+    {
+        blit_framebuffer(x0, y0, x1, y1, u0, v0, u1, v1, mask, filter);
+        end_incomplete_fbo(&binding);
+    }
+    else if (!inject("resolve", 0)) blit_framebuffer(x0, y0, x1, y1, u0, v0, u1, v1, mask, filter);
 }
 
 static void fault_gen(GLsizei count, GLuint* names)
@@ -415,6 +570,13 @@ void* dlsym(void* handle, const char* name)
     WRAP("glBindFramebuffer", bind_framebuffer, fault_bind)
     WRAP("glDrawArrays", draw_arrays, fault_draw)
     WRAP("glDrawArraysInstanced", draw_arrays_instanced, fault_draw_instanced)
+    WRAP("glClear", clear_buffers, fault_clear)
+    WRAP("glCheckFramebufferStatus", check_framebuffer, fault_framebuffer_status)
+    WRAP("glRenderbufferStorageMultisample", msaa_storage, fault_msaa_storage)
+    WRAP("glTexImage2D", tex_image_2d, fault_tex_image_2d)
+    WRAP("glGenTextures", gen_textures, fault_gen_textures)
+    WRAP("glTexSubImage2D", tex_sub_image_2d, fault_tex_sub_image_2d)
+    WRAP("glGetError", get_gl_error, fault_gl_error)
     WRAP("glReadPixels", read_pixels, fault_read)
     WRAP("glGetTexImage", get_tex_image, fault_download)
     WRAP("glBlitFramebuffer", blit_framebuffer, fault_resolve)

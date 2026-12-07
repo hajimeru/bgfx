@@ -24,6 +24,9 @@
 #include "config.h"
 
 #include <inttypes.h>
+#if BX_PLATFORM_LINUX
+# include <atomic>
+#endif
 
 // Check handle, cannot be bgfx::kInvalidHandle and must be valid.
 #define BGFX_CHECK_HANDLE(_desc, _handleAlloc, _handle) \
@@ -76,6 +79,24 @@ namespace bgfx
 	void trace(const char* _filePath, uint16_t _line, const char* _format, ...);
 	void notifyOpenGLFault(const OpenGLFault& _fault);
 	void notifyScreenshotFailure(FrameBufferHandle _handle, const char* _token);
+#if BX_PLATFORM_LINUX
+	struct EglFaultTraceStamp
+	{
+		bool shouldTrace(uint32_t _fault, uint32_t _frame)
+		{
+			if (_fault == fault && _frame - frame < 120)
+			{
+				return false;
+			}
+			fault = _fault;
+			frame = _frame;
+			return true;
+		}
+
+		uint32_t fault = UINT32_MAX;
+		uint32_t frame = 0;
+	};
+#endif
 	void notifyReadbackFailure(const void* _data);
 	void notifyReadbackFailure(const void* _data, uint32_t _fault, uint32_t _frame);
 
@@ -307,6 +328,8 @@ namespace bgfx
 
 	extern InternalData g_internalData;
 	extern PlatformData g_platformData;
+	OpenGLStartupInfo& openGLStartupInfo();
+	void recordOpenGLStartupFailure(const char* _stage, const char* _operation, uint32_t _nativeError);
 	extern bool g_platformDataChangedSinceReset;
 	extern void isFrameBufferValid(uint8_t _num, const Attachment* _attachment, bx::Error* _err);
 	extern void isIdentifierValid(const bx::StringView& _name, bx::Error* _err);
@@ -1044,14 +1067,18 @@ namespace bgfx
 			);
 
 	public:
-		CommandBuffer()
+		explicit CommandBuffer(bool _allocate = true)
 			: m_buffer(NULL)
 			, m_pos(0)
 			, m_size(0)
+			, m_capacity(0)
 			, m_minCapacity(0)
 		{
-			resize();
-			finish();
+			if (_allocate)
+			{
+				resize();
+				finish();
+			}
 		}
 
 		~CommandBuffer()
@@ -1205,6 +1232,7 @@ namespace bgfx
 			m_size = 0;
 #if BX_PLATFORM_LINUX
 			m_memoryPayloads.clear();
+			m_commandOffsets.clear();
 #endif
 		}
 
@@ -1234,6 +1262,9 @@ namespace bgfx
 			bool texture;
 		};
 		stl::vector<MemoryPayload> m_memoryPayloads;
+		stl::vector<uint32_t> m_commandOffsets;
+		uint32_t m_admittedCommandBytes = 0;
+		uint64_t m_admittedUploadBytes = 0;
 #endif
 	};
 
@@ -3366,7 +3397,10 @@ namespace bgfx
 		struct ReadbackCommand
 		{
 			uint32_t offset;
-			const void* destination;
+			void* destination;
+			TextureHandle texture;
+			uint16_t layer;
+			uint8_t mip;
 		};
 		stl::vector<ReadbackCommand> m_readbackCommands;
 		bool m_shutdownRenderer;
@@ -3465,6 +3499,9 @@ namespace bgfx
 
 			m_key.reset();
 			m_discard = false;
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+			m_rejectedDrawInput = false;
+#endif
 			m_draw.clear(BGFX_DISCARD_ALL);
 			m_compute.clear(BGFX_DISCARD_ALL);
 			m_bind.clear(BGFX_DISCARD_ALL);
@@ -3473,6 +3510,9 @@ namespace bgfx
 		void begin(Frame* _frame, uint8_t _idx)
 		{
 			m_frame = _frame;
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+			m_rejectedDrawInput = false;
+#endif
 
 			m_cpuTimeBegin = bx::getHPCounter();
 
@@ -3889,6 +3929,12 @@ namespace bgfx
 			}
 
 			m_discard = false;
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+			if (_flags & BGFX_DISCARD_STATE)
+			{
+				m_rejectedDrawInput = false;
+			}
+#endif
 			m_draw.clear(_flags);
 			m_compute.clear(_flags);
 			clearBind(_flags);
@@ -3947,6 +3993,9 @@ namespace bgfx
 		uint32_t m_numVertices[BGFX_CONFIG_MAX_VERTEX_STREAMS];
 		uint8_t  m_uniformIdx;
 		bool     m_discard;
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+		bool     m_rejectedDrawInput;
+#endif
 
 		typedef stl::unordered_set<uint16_t> HandleSet;
 		HandleSet m_uniformSet;
@@ -4676,11 +4725,21 @@ namespace bgfx
 
 		// game thread
 		bool init(const Init& _init);
+		void destroyEncoders();
+		void waitForRenderThreadExit();
 		void shutdown();
+		bool admitResources(uint32_t _commandBytes, uint64_t _uploadBytes = 0, bool _post = false);
+		bool admitResourceMemory(const Memory* _memory, uint32_t _commandBytes, bool _texture = false);
 
 		CommandBuffer& getCommandBuffer(CommandBuffer::Enum _cmd)
 		{
 			CommandBuffer& cmdbuf = _cmd < CommandBuffer::End ? m_submit->m_cmdPre : m_submit->m_cmdPost;
+#if BX_PLATFORM_LINUX
+			if (m_trackDeferredResources)
+			{
+				cmdbuf.m_commandOffsets.push_back(cmdbuf.m_pos);
+			}
+#endif
 			uint8_t cmd = (uint8_t)_cmd;
 			cmdbuf.write(cmd);
 			return cmdbuf;
@@ -4689,6 +4748,9 @@ namespace bgfx
 		BGFX_API_FUNC(void reset(uint32_t _width, uint32_t _height, uint32_t _flags, TextureFormat::Enum _formatColor) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+#if BX_PLATFORM_LINUX
+			m_pendingResourceReset.valid = false;
+#endif
 
 			BX_ASSERT(false
 				|| !m_headless
@@ -4717,6 +4779,15 @@ namespace bgfx
 				// Nothing changed, ignore request.
 				return;
 			}
+
+#if BX_PLATFORM_LINUX
+			// A reset may emit one resize command for each ratio-sized texture.
+			if (m_trackDeferredResources && !admitResources(16u * m_textureHandle.getNumHandles()))
+			{
+				m_pendingResourceReset = {true, _width, _height, _flags, _formatColor};
+				return;
+			}
+#endif
 
 			const uint32_t maskFlags = ~(0
 				| (0 != (g_caps.supported & BGFX_CAPS_TRANSPARENT_BACKBUFFER) ? 0 : BGFX_RESET_TRANSPARENT_BACKBUFFER)
@@ -4844,15 +4915,23 @@ namespace bgfx
 			return &stats;
 		}
 
-		BGFX_API_FUNC(IndexBufferHandle createIndexBuffer(const Memory* _mem, uint16_t _flags) )
+		BGFX_API_FUNC(IndexBufferHandle createIndexBuffer(const Memory* _mem, uint16_t _flags, const void* _source = NULL, uint32_t _sourceSize = 0) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (NULL == _mem ? !admitResources(24, uint64_t(_sourceSize) + sizeof(Memory)) : !admitResourceMemory(_mem, 24))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			IndexBufferHandle handle = { m_indexBufferHandle.alloc() };
 
 			BX_WARN(isValid(handle), "Failed to allocate index buffer handle.");
 			if (isValid(handle) )
 			{
+				if (NULL == _mem)
+				{
+					_mem = copy(_source, _sourceSize);
+				}
 				IndexBuffer& ib = m_indexBuffers[handle.idx];
 				ib.m_size  = _mem->size;
 				ib.m_flags = _flags;
@@ -4864,7 +4943,7 @@ namespace bgfx
 
 				setDebugNameForHandle(handle);
 			}
-			else
+			else if (NULL != _mem)
 			{
 				release(_mem);
 			}
@@ -4906,6 +4985,10 @@ namespace bgfx
 			if (isValid(layoutHandle) )
 			{
 				return layoutHandle;
+			}
+			if (!admitResources(sizeof(VertexLayout) + 8))
+			{
+				return BGFX_INVALID_HANDLE;
 			}
 
 			layoutHandle = { m_layoutHandle.alloc() };
@@ -4953,9 +5036,13 @@ namespace bgfx
 			}
 		}
 
-		BGFX_API_FUNC(VertexBufferHandle createVertexBuffer(const Memory* _mem, const VertexLayout& _layout, uint16_t _flags) )
+		BGFX_API_FUNC(VertexBufferHandle createVertexBuffer(const Memory* _mem, const VertexLayout& _layout, uint16_t _flags, const void* _source = NULL, uint32_t _sourceSize = 0) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (NULL == _mem ? !admitResources(24, uint64_t(_sourceSize) + sizeof(Memory)) : !admitResourceMemory(_mem, 24))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			VertexBufferHandle handle = { m_vertexBufferHandle.alloc() };
 
@@ -4966,7 +5053,15 @@ namespace bgfx
 				{
 					BX_TRACE("WARNING: Failed to allocate vertex layout handle (BGFX_CONFIG_MAX_VERTEX_LAYOUTS, max: %d).", BGFX_CONFIG_MAX_VERTEX_LAYOUTS);
 					m_vertexBufferHandle.free(handle.idx);
+					if (NULL != _mem)
+					{
+						release(_mem);
+					}
 					return BGFX_INVALID_HANDLE;
+				}
+				if (NULL == _mem)
+				{
+					_mem = copy(_source, _sourceSize);
 				}
 
 				m_vertexLayoutRef.add(handle, layoutHandle, _layout.m_hash);
@@ -4987,7 +5082,10 @@ namespace bgfx
 			}
 
 			BX_TRACE("WARNING: Failed to allocate vertex buffer handle (BGFX_CONFIG_MAX_VERTEX_BUFFERS, max: %d).", BGFX_CONFIG_MAX_VERTEX_BUFFERS);
-			release(_mem);
+			if (NULL != _mem)
+			{
+				release(_mem);
+			}
 
 			return BGFX_INVALID_HANDLE;
 		}
@@ -5086,6 +5184,10 @@ namespace bgfx
 		BGFX_API_FUNC(DynamicIndexBufferHandle createDynamicIndexBuffer(uint32_t _num, uint16_t _flags) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (!admitResources(16))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			DynamicIndexBufferHandle handle = { m_dynamicIndexBufferHandle.alloc() };
 			if (!isValid(handle) )
@@ -5123,6 +5225,10 @@ namespace bgfx
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
 			BX_ASSERT(0 == (_flags & BGFX_BUFFER_COMPUTE_WRITE), "Can't initialize compute write buffer from CPU.");
+			if (!admitResourceMemory(_mem, 48))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			const uint32_t indexSize = 0 == (_flags & BGFX_BUFFER_INDEX32) ? 2 : 4;
 			DynamicIndexBufferHandle handle = createDynamicIndexBuffer(_mem->size/indexSize, _flags);
@@ -5133,16 +5239,20 @@ namespace bgfx
 				return BGFX_INVALID_HANDLE;
 			}
 
-			update(handle, 0, _mem);
+			update(handle, 0, _mem, true);
 
 			return handle;
 		}
 
-		BGFX_API_FUNC(void update(DynamicIndexBufferHandle _handle, uint32_t _startIndex, const Memory* _mem) )
+		BGFX_API_FUNC(void update(DynamicIndexBufferHandle _handle, uint32_t _startIndex, const Memory* _mem, bool _reserved = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
 			BGFX_CHECK_HANDLE("updateDynamicIndexBuffer", m_dynamicIndexBufferHandle, _handle);
+			if (!_reserved && !admitResourceMemory(_mem, 48))
+			{
+				return;
+			}
 
 			DynamicIndexBuffer& dib = m_dynamicIndexBuffers[_handle.idx];
 			BX_ASSERT(0 == (dib.m_flags & BGFX_BUFFER_COMPUTE_WRITE), "Can't update GPU write buffer from CPU.");
@@ -5272,6 +5382,10 @@ namespace bgfx
 		BGFX_API_FUNC(DynamicVertexBufferHandle createDynamicVertexBuffer(uint32_t _num, const VertexLayout& _layout, uint16_t _flags) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (!admitResources(16))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			VertexLayoutHandle layoutHandle = findOrCreateVertexLayout(_layout);
 			if (!isValid(layoutHandle) )
@@ -5319,6 +5433,10 @@ namespace bgfx
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
 			BX_ASSERT(0 == (_flags & BGFX_BUFFER_COMPUTE_WRITE), "Can't initialize compute write buffer from CPU.");
+			if (!admitResourceMemory(_mem, 48))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			uint32_t numVertices = _mem->size/_layout.m_stride;
 			DynamicVertexBufferHandle handle = createDynamicVertexBuffer(numVertices, _layout, _flags);
@@ -5329,16 +5447,20 @@ namespace bgfx
 				return BGFX_INVALID_HANDLE;
 			}
 
-			update(handle, 0, _mem);
+			update(handle, 0, _mem, true);
 
 			return handle;
 		}
 
-		BGFX_API_FUNC(void update(DynamicVertexBufferHandle _handle, uint32_t _startVertex, const Memory* _mem) )
+		BGFX_API_FUNC(void update(DynamicVertexBufferHandle _handle, uint32_t _startVertex, const Memory* _mem, bool _reserved = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
 			BGFX_CHECK_HANDLE("updateDynamicVertexBuffer", m_dynamicVertexBufferHandle, _handle);
+			if (!_reserved && !admitResourceMemory(_mem, 48))
+			{
+				return;
+			}
 
 			DynamicVertexBuffer& dvb = m_dynamicVertexBuffers[_handle.idx];
 			BX_ASSERT(0 == (dvb.m_flags & BGFX_BUFFER_COMPUTE_WRITE), "Can't update GPU write buffer from CPU.");
@@ -5583,6 +5705,10 @@ namespace bgfx
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 			BX_UNUSED(_num);
+			if (!admitResources(16))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 			IndirectBufferHandle handle = { m_vertexBufferHandle.alloc() };
 
 			BX_WARN(isValid(handle), "Failed to allocate draw indirect buffer handle.");
@@ -5691,6 +5817,10 @@ namespace bgfx
 				release(_mem);
 				return BGFX_INVALID_HANDLE;
 			}
+			if (!admitResourceMemory(_mem, 24 + count * 272u))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			ShaderHandle handle = { m_shaderHandle.alloc() };
 
@@ -5751,7 +5881,7 @@ namespace bgfx
 				if (PredefinedUniform::Count == predefined
 				&&  UniformType::End != UniformType::Enum(type) )
 				{
-					uniforms[sr.m_num] = createUniform(name, UniformFreq::Count, UniformType::Enum(type), num);
+					uniforms[sr.m_num] = createUniform(name, UniformFreq::Count, UniformType::Enum(type), num, true);
 					sr.m_num++;
 				}
 			}
@@ -5801,6 +5931,10 @@ namespace bgfx
 				, &_name
 				);
 
+			if (!admitResources(8 + len))
+			{
+				return;
+			}
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::SetName);
 			cmdbuf.write(_handle);
 			cmdbuf.write(len);
@@ -5909,8 +6043,7 @@ namespace bgfx
 					BX_TRACE("Vertex shader output doesn't match fragment shader input.");
 					return BGFX_INVALID_HANDLE;
 				}
-
-				handle.idx = m_programHandle.alloc();
+				handle.idx = admitResources(12) ? m_programHandle.alloc() : kInvalidHandle;
 
 				BX_WARN(isValid(handle), "Failed to allocate program handle.");
 				if (isValid(handle) )
@@ -5962,7 +6095,7 @@ namespace bgfx
 			}
 			else
 			{
-				handle.idx = m_programHandle.alloc();
+				handle.idx = admitResources(12) ? m_programHandle.alloc() : kInvalidHandle;
 
 				BX_WARN(isValid(handle), "Failed to allocate program handle.");
 				if (isValid(handle) )
@@ -6020,7 +6153,7 @@ namespace bgfx
 			}
 		}
 
-		BGFX_API_FUNC(TextureHandle createTexture(const Memory* _mem, uint64_t _flags, uint8_t _skip, TextureInfo* _info, BackbufferRatio::Enum _ratio, bool _immutable, uint64_t _external) )
+		BGFX_API_FUNC(TextureHandle createTexture(const Memory* _mem, uint64_t _flags, uint8_t _skip, TextureInfo* _info, BackbufferRatio::Enum _ratio, bool _immutable, uint64_t _external, bool _hasInternalChunk = false, bool _reserved = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
@@ -6031,7 +6164,8 @@ namespace bgfx
 			}
 
 			bimg::ImageContainer imageContainer;
-			if (bimg::imageParse(imageContainer, _mem->data, _mem->size) )
+			if ((_hasInternalChunk || !isInternalTextureMemory(_mem))
+			&&  bimg::imageParse(imageContainer, _mem->data, _mem->size) )
 			{
 				calcTextureSize(*_info
 					, (uint16_t)imageContainer.m_width
@@ -6054,16 +6188,29 @@ namespace bgfx
 				_info->bitsPerPixel = 0;
 				_info->cubeMap = false;
 
+				if (_hasInternalChunk)
+				{
+					releaseTexturePixels(_mem);
+				}
+				release(_mem);
 				return BGFX_INVALID_HANDLE;
 			}
 
 			_flags |= imageContainer.m_srgb ? BGFX_TEXTURE_SRGB : 0;
+			if (!_reserved && !admitResourceMemory(_mem, 48, _hasInternalChunk))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			TextureHandle handle = { m_textureHandle.alloc() };
 			BX_WARN(isValid(handle), "Failed to allocate texture handle.");
 
 			if (!isValid(handle) )
 			{
+				if (_hasInternalChunk)
+				{
+					releaseTexturePixels(_mem);
+				}
 				release(_mem);
 				return BGFX_INVALID_HANDLE;
 			}
@@ -6095,7 +6242,7 @@ namespace bgfx
 
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::CreateTexture);
 			cmdbuf.write(handle);
-			cmdbuf.writeMemory(_mem, true);
+			cmdbuf.writeMemory(_mem, _hasInternalChunk);
 			cmdbuf.write(_flags);
 			cmdbuf.write(_skip);
 			cmdbuf.write(_external);
@@ -6104,6 +6251,9 @@ namespace bgfx
 
 			return handle;
 		}
+
+		static bool isInternalTextureMemory(const Memory* _mem);
+		static void releaseTexturePixels(const Memory* _mem);
 
 		BGFX_API_FUNC(void setName(TextureHandle _handle, const bx::StringView& _name) )
 		{
@@ -6158,9 +6308,13 @@ namespace bgfx
 			const uint16_t numLayers = uint16_t(ref.m_numLayers * (ref.m_cubeMap ? 6 : 1) );
 			BX_ASSERT(_layer < numLayers, "Invalid layer: %d num layers: %d", _layer, numLayers);
 			BX_UNUSED(ref, numLayers);
+			if (!admitResources(32, 0, true))
+			{
+				return UINT32_MAX;
+			}
 
 #if BX_PLATFORM_LINUX
-			m_submit->m_readbackCommands.push_back({m_submit->m_cmdPost.m_pos, _data});
+			m_submit->m_readbackCommands.push_back({m_submit->m_cmdPost.m_pos, _data, _handle, _layer, _mip});
 #endif
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::ReadTexture);
 			cmdbuf.write(_handle);
@@ -6239,7 +6393,7 @@ namespace bgfx
 			}
 		}
 
-		BGFX_API_FUNC(void updateTexture(
+		BGFX_API_FUNC(bool updateTexture(
 			  TextureHandle _handle
 			, uint8_t _side
 			, uint8_t _mip
@@ -6251,16 +6405,22 @@ namespace bgfx
 			, uint16_t _depth
 			, uint16_t _pitch
 			, const Memory* _mem
+			, const void* _source = NULL
+			, uint32_t _sourceSize = 0
 		) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
+			const uint32_t memorySize = NULL != _mem ? _mem->size : _sourceSize;
 			const TextureRef& ref = m_textureRef[_handle.idx];
 			if (ref.m_immutable)
 			{
 				BX_WARN(false, "Can't update immutable texture.");
-				release(_mem);
-				return;
+				if (NULL != _mem)
+				{
+					release(_mem);
+				}
+				return false;
 			}
 
 			{
@@ -6286,12 +6446,12 @@ namespace bgfx
 					+ rectPitch
 					;
 
-				if (_mem->size < needed)
+				if (memorySize < needed)
 				{
 					BX_WARN(false
 						, "Texture update source memory is too small (%d bytes, needs %d) "
 						  "for a %dx%dx%d %s rect with pitch %d; skipping."
-						, _mem->size
+						, memorySize
 						, needed
 						, _width
 						, _height
@@ -6299,10 +6459,24 @@ namespace bgfx
 						, bimg::getName(format)
 						, srcPitch
 						);
-					release(_mem);
-
-					return;
+					if (NULL != _mem)
+					{
+						release(_mem);
+					}
+					return false;
 				}
+			}
+			if (NULL == _mem)
+			{
+				if (!admitResources(40, uint64_t(memorySize) + sizeof(Memory)))
+				{
+					return false;
+				}
+				_mem = copy(_source, memorySize);
+			}
+			else if (!admitResourceMemory(_mem, 40))
+			{
+				return false;
 			}
 
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::UpdateTexture);
@@ -6319,11 +6493,16 @@ namespace bgfx
 			cmdbuf.write(_depth);
 			cmdbuf.write(_pitch);
 			cmdbuf.writeMemory(_mem);
+			return true;
 		}
 
 		BGFX_API_FUNC(void clearTexture(TextureHandle _handle, uint8_t _mip, uint8_t _numMips, uint16_t _layer, uint16_t _numLayers) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (!admitResources(12))
+			{
+				return;
+			}
 
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::ClearTexture);
 			cmdbuf.write(_handle);
@@ -6340,12 +6519,12 @@ namespace bgfx
 			bx::ErrorAssert err;
 			isFrameBufferValid(_num, _attachment, &err);
 
-			if (!err.isOk() )
+			if (!err.isOk())
 			{
 				return BGFX_INVALID_HANDLE;
 			}
 
-			FrameBufferHandle handle = { m_frameBufferHandle.alloc() };
+			FrameBufferHandle handle = { admitResources(8 + sizeof(Attachment) * _num) ? m_frameBufferHandle.alloc() : kInvalidHandle };
 			BX_WARN(isValid(handle), "Failed to allocate frame buffer handle.");
 
 			if (isValid(handle) )
@@ -6393,6 +6572,10 @@ namespace bgfx
 		BGFX_API_FUNC(FrameBufferHandle createFrameBuffer(void* _nwh, uint16_t _width, uint16_t _height, TextureFormat::Enum _format, TextureFormat::Enum _depthFormat) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (!admitResources(40))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			FrameBufferHandle handle = { m_frameBufferHandle.alloc() };
 			BX_WARN(isValid(handle), "Failed to allocate frame buffer handle.");
@@ -6446,7 +6629,13 @@ namespace bgfx
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 			const uint32_t generation = windowFrameBufferGeneration(_handle, _nwh);
-			if (RendererType::Vulkan != g_caps.rendererType || 0 == generation)
+			bool supported = RendererType::Vulkan == g_caps.rendererType;
+#if BX_PLATFORM_LINUX
+			supported |= (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
+				&& NativeWindowHandleType::Default == g_platformData.type
+				&& 0 != _width && 0 != _height;
+#endif
+			if (0 == generation || !supported || !admitResources(16))
 			{
 				return false;
 			}
@@ -6514,7 +6703,7 @@ namespace bgfx
 			}
 		}
 
-		BGFX_API_FUNC(UniformHandle createUniform(const char* _name, UniformFreq::Enum _freq, UniformType::Enum _type, uint16_t _num) )
+		BGFX_API_FUNC(UniformHandle createUniform(const char* _name, UniformFreq::Enum _freq, UniformType::Enum _type, uint16_t _num, bool _reserved = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
@@ -6543,6 +6732,11 @@ namespace bgfx
 
 				const uint32_t oldsize = g_uniformTypeSize[uniform.m_type];
 				const uint32_t newsize = g_uniformTypeSize[_type];
+				const bool grows = oldsize < newsize || uniform.m_num < _num;
+				if (grows && !_reserved && !admitResources(12 + bx::strLen(_name)))
+				{
+					return BGFX_INVALID_HANDLE;
+				}
 
 				if (UniformFreq::Count != _freq)
 				{
@@ -6550,8 +6744,7 @@ namespace bgfx
 					uniform.m_freq = _freq;
 				}
 
-				if (oldsize < newsize
-				||  uniform.m_num < _num)
+				if (grows)
 				{
 					uniform.m_type = oldsize < newsize ? _type : uniform.m_type;
 					uniform.m_num  = bx::max<uint16_t>(uniform.m_num, _num);
@@ -6571,6 +6764,10 @@ namespace bgfx
 				return handle;
 			}
 
+			if (!_reserved && !admitResources(12 + bx::strLen(_name)))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 			UniformHandle handle = { m_uniformHandle.alloc() };
 
 			if (!isValid(handle) )
@@ -6643,6 +6840,10 @@ namespace bgfx
 		BGFX_API_FUNC(OcclusionQueryHandle createOcclusionQuery() )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (!admitResources(4))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
 
 			OcclusionQueryHandle handle = { m_occlusionQueryHandle.alloc() };
 			if (isValid(handle) )
@@ -6686,7 +6887,7 @@ namespace bgfx
 			m_freeOcclusionQueryHandle[m_numFreeOcclusionQueryHandles++] = _handle;
 		}
 
-		BGFX_API_FUNC(void requestScreenShot(FrameBufferHandle _handle, const char* _filePath) )
+		BGFX_API_FUNC(bool requestScreenShot(FrameBufferHandle _handle, const char* _filePath, bool _notifyRejection) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
@@ -6698,8 +6899,11 @@ namespace bgfx
 				if (!fbr.m_window)
 				{
 					BX_TRACE("requestScreenShot can be done only for window frame buffer handles (handle: %d).", _handle.idx);
-					rejectScreenShot(_handle, _filePath);
-					return;
+					if (_notifyRejection)
+					{
+						rejectScreenShot(_handle, _filePath);
+					}
+					return false;
 				}
 			}
 
@@ -6709,24 +6913,29 @@ namespace bgfx
 				if (screenShot.handle.idx == _handle.idx)
 				{
 					BX_TRACE("Already requested screenshot on handle %d.", _handle.idx);
-					if (0 != bx::strCmp(screenShot.filePath.getCPtr(), _filePath) )
+					const bool sameRequest = 0 == bx::strCmp(screenShot.filePath.getCPtr(), _filePath);
+					if (!sameRequest && _notifyRejection)
 					{
 						rejectScreenShot(_handle, _filePath);
 					}
-					return;
+					return sameRequest;
 				}
 			}
 
 			if (m_submit->m_numScreenShots >= BGFX_CONFIG_MAX_SCREENSHOTS)
 			{
 				BX_TRACE("Only %d screenshots can be requested.", BGFX_CONFIG_MAX_SCREENSHOTS);
-				rejectScreenShot(_handle, _filePath);
-				return;
+				if (_notifyRejection)
+				{
+					rejectScreenShot(_handle, _filePath);
+				}
+				return false;
 			}
 
 			ScreenShot& screenShot = m_submit->m_screenShot[m_submit->m_numScreenShots++];
 			screenShot.handle = _handle;
 			screenShot.filePath.set(_filePath);
+			return true;
 		}
 
 		void rejectScreenShot(FrameBufferHandle _handle, const char* _filePath)
@@ -6753,6 +6962,10 @@ namespace bgfx
 		BGFX_API_FUNC(void setViewName(ViewId _id, const bx::StringView& _name) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
+			if (!admitResources(8 + _name.getLength()))
+			{
+				return;
+			}
 
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::UpdateViewName);
 			cmdbuf.write(_id);
@@ -6862,6 +7075,17 @@ namespace bgfx
 		void flushTextureUpdateBatch(CommandBuffer& _cmdbuf);
 		void rendererExecCommands(CommandBuffer& _cmdbuf, uint32_t _offset = 0, uint32_t _deferredFault = 0);
 		bool runResourceCommands(CommandBuffer& _cmdbuf, bool _post);
+#if BX_PLATFORM_LINUX
+		void deferResourceCommands(CommandBuffer& _cmdbuf, uint32_t _fault);
+		bool takeReplayCommand(CommandBuffer& _cmdbuf);
+		void completeReplayCommand();
+		void releaseResourceAdmission(CommandBuffer& _cmdbuf);
+		void reportResourceAdmission(uint32_t _fault, uint32_t _frame);
+		bool hasPendingResources() const;
+		bool isResourcePending(Handle _handle) const;
+		uint32_t pendingResourceFault() const;
+		uint8_t pendingFramebufferAttachments(FrameBufferHandle _handle, TextureHandle* _out) const;
+#endif
 
 #if BGFX_CONFIG_MULTITHREADED
 		void apiSemPost()
@@ -7078,10 +7302,54 @@ namespace bgfx
 		// Deferred resource payloads are owned by these command streams until dispatch.
 		struct DeferredResourceCommands
 		{
-			CommandBuffer* buffer;
+			explicit DeferredResourceCommands(uint32_t _fault)
+				: buffer(false)
+				, fault(_fault)
+			{
+			}
+
+			CommandBuffer buffer;
 			uint32_t fault;
+			uint32_t cursor = 0;
+			struct Command
+			{
+				uint32_t offset;
+				uint32_t key;
+				uint64_t bytes;
+			};
+			stl::vector<Command> commands;
 		};
-		stl::vector<DeferredResourceCommands> m_deferredResources;
+		stl::vector<DeferredResourceCommands*> m_deferredResources;
+		stl::unordered_map<uint32_t, uint32_t> m_pendingResourceCommands;
+		struct PendingAttachments
+		{
+			TextureHandle handles[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+			uint8_t count;
+		};
+		PendingAttachments m_pendingAttachments[BGFX_CONFIG_MAX_FRAME_BUFFERS] = {};
+		uint32_t m_deferredResourceHead = 0;
+		uint32_t m_replayCommands = 0;
+		uint64_t m_replayBytes = 0;
+		struct ResourceReset
+		{
+			bool valid;
+			uint32_t width;
+			uint32_t height;
+			uint32_t flags;
+			TextureFormat::Enum format;
+		};
+		ResourceReset m_pendingResourceReset = {};
+		std::atomic<uint32_t> m_resourceCommandBytes{0};
+		std::atomic<uint64_t> m_resourceUploadBytes{0};
+		std::atomic<uint32_t> m_resourceAdmissionFault{0};
+		std::atomic<uint32_t> m_resourceRejects{0};
+		uint32_t m_resourceReportedRejects = 0;
+		uint32_t m_resourcePeakCommandBytes = 0;
+		uint32_t m_eglRetiredFault = 0;
+		uint64_t m_resourcePeakUploadBytes = 0;
+		EglFaultTraceStamp m_resourceReadbackTrace;
+		EglFaultTraceStamp m_resourceScreenshotTrace[BGFX_CONFIG_MAX_FRAME_BUFFERS + 1];
+		bool m_trackDeferredResources = false;
 		bool m_closeRenderer = false;
 #endif
 
@@ -7091,6 +7359,18 @@ namespace bgfx
 		uint32_t m_windowFrameBufferGeneration[BGFX_CONFIG_MAX_FRAME_BUFFERS] = {};
 		uint32_t m_renderWindowFrameBufferGeneration[BGFX_CONFIG_MAX_FRAME_BUFFERS] = {};
 	};
+
+#if BX_PLATFORM_LINUX
+	namespace gl
+	{
+		void getEglWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height);
+	}
+
+	bool eglHasPendingResources();
+	bool eglIsResourcePending(Handle _handle);
+	uint32_t eglPendingResourceFault();
+	uint8_t eglPendingFramebufferAttachments(FrameBufferHandle _handle, TextureHandle* _out);
+#endif
 
 #undef BGFX_API_FUNC
 

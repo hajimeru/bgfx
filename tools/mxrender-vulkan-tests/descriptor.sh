@@ -28,7 +28,8 @@ varying="$sources/descriptor_varying.def.sc"
 
 if [ "$#" = 0 ]; then
     set -- graphics-control graphics-pool graphics-fragmented graphics-create graphics-retry graphics-other graphics-limit graphics-reuse graphics-reset \
-        compute-control compute-other text-control text-other
+        compute-control compute-other text-control text-other \
+        graphics-shader graphics-layout graphics-pipeline graphics-cache compute-pipeline
 fi
 cd "$output"
 failures=0

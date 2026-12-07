@@ -17,6 +17,10 @@ if [ "${1:-}" = --recovery ]; then
         fault-label-pending fault-marker-strict fault-label-strict fault-timeralloc-strict fault-occalloc-strict \
         fault-pre fault-post fault-present fault-present-repeat fault-lost fault-lost-main fault-compute fault-resolve \
         fault-main fault-init fault-copy fault-rtt fault-shotbind fault-shotlost fault-download \
+        fault-texture-storage fault-texture-update fault-texture-name fault-refresh fault-refresh-repeat \
+        fault-msaa-storage fault-msaa-status fault-lost-readback \
+        fault-lost-gl fault-lost-gl-strict fault-clear-fbo fault-draw-fbo fault-read-fbo fault-resolve-fbo \
+        fault-draw-fbo-before fault-rtt-clear-fbo fault-rtt-clear-depth-fbo fault-status-fbo \
         fault-bind-flip-before fault-bind-precise fault-bind-blit fault-interval fault-interval-resize fault-viewbind \
         fault-mainrestore fault-mainrestore-before fault-mainresources fault-mainshot fault-mainrestore-strict \
         fault-sidesurface fault-sidecontext fault-sidebind fault-siderestore fault-sidesurface-strict "$@"

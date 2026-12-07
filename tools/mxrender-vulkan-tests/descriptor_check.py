@@ -12,8 +12,17 @@ frames = re.split(r'^DESC_TEST frame=[0-3]$', log, flags=re.M)[1:]
 assert len(frames) == 4
 command = {'graphics': 'draw', 'compute': 'dispatch', 'text': 'draw-indexed'}[workload]
 executed = [frame.count(f'DESC_TEST {command}\n') for frame in frames]
-assert executed == [1, int(mode in ('control', 'pool', 'fragmented', 'reuse', 'reset')), 1, 1], executed
+cold = mode in ('shader', 'layout') or (workload == 'compute' and mode == 'pipeline')
+assert executed == [int(not cold), int(mode in ('control', 'pool', 'fragmented', 'reuse', 'reset', 'cache')), 1, 1], executed
 assert all(frame.count('DESC_TEST present=0\n') == 2 for frame in frames)
+
+if mode in ('other', 'reuse', 'limit'):
+    result = '-1000069000' if mode == 'limit' else '-1'
+    detected = re.findall(r'Vulkan fault #([1-9]\d*) operation=vkAllocateDescriptorSets origin=descriptor '
+                          rf'error={result} \S+ action=skip-command', frames[1])
+    assert len(detected) == 1, detected
+    recovery_frame = frames[1 if mode == 'reuse' else 2]
+    assert f'Vulkan fault #{detected[0]} operation=vkAllocateDescriptorSets origin=descriptor action=recovered' in recovery_frame
 
 failed_frame = frames[1]
 faults = re.findall(r'DESC_TEST fault=(\w+) result=(-?\d+)', failed_frame)
@@ -30,6 +39,10 @@ else:
         'other': [('allocate', '-1')],
         'reuse': [('allocate', '-1')],
         'reset': [('reset', '-13')],
+        'shader': [('shader', '-1')],
+        'layout': [('layout', '-1')],
+        'pipeline': [('pipeline', '-1')],
+        'cache': [('cache', '-1')],
     }
     assert faults == expected[mode], faults
     assert failed_frame.count('DESC_TEST pool=0') == int(mode in ('pool', 'fragmented', 'retry', 'reset'))

@@ -15,7 +15,7 @@ struct Geometry
     bgfx::DynamicVertexBufferHandle dynamicVertices = BGFX_INVALID_HANDLE;
     bgfx::DynamicIndexBufferHandle dynamicIndices = BGFX_INVALID_HANDLE;
 
-    void draw(bgfx::ProgramHandle program) const
+    void draw(bgfx::ProgramHandle program, bgfx::ViewId view = 0) const
     {
         if (bgfx::isValid(dynamicVertices))
             bgfx::setVertexBuffer(0, dynamicVertices, 0, 3);
@@ -26,7 +26,7 @@ struct Geometry
         else
             bgfx::setIndexBuffer(indices, 0, 3);
         bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
-        bgfx::submit(0, program);
+        bgfx::submit(view, program);
     }
 
     void destroy() const
@@ -55,6 +55,7 @@ int main(int argc, char** argv)
     const char* kind = argv[1];
     const char* fault = argv[2];
     const bool dynamic = std::strstr(kind, "dynamic") != nullptr;
+    const bool unusedStorage = std::strstr(kind, "unused-storage") != nullptr;
     const uint16_t dynamicFlags = std::strstr(kind, "dedicated") ? BGFX_BUFFER_COMPUTE_READ : BGFX_BUFFER_NONE;
     const bool vertex = std::strstr(kind, "vertex") != nullptr;
     const bool upload = std::strcmp(fault, "map") == 0 || std::strcmp(fault, "staging") == 0 || std::strcmp(fault, "control-large") == 0;
@@ -88,6 +89,13 @@ int main(int argc, char** argv)
     layout.begin(bgfx::RendererType::Vulkan).add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
     static const float positions[] = {-1.0f, -1.0f, 0.0f, 3.0f, -1.0f, 0.0f, -1.0f, 3.0f, 0.0f};
     static const uint16_t indices[] = {0, 1, 2};
+    Geometry healthy;
+    if (unusedStorage)
+    {
+        healthy.vertices = bgfx::createVertexBuffer(bgfx::copy(positions, sizeof(positions)), layout);
+        healthy.indices = bgfx::createIndexBuffer(bgfx::copy(indices, sizeof(indices)));
+        bgfx::frame();
+    }
     std::vector<float> largeVertex;
     std::vector<uint16_t> largeIndex;
     if (upload && vertex)
@@ -114,7 +122,7 @@ int main(int argc, char** argv)
         {
             geometry.vertices = bgfx::createVertexBuffer(vertex && upload
                 ? bgfx::copy(largeVertex.data(), uint32_t(largeVertex.size()*sizeof(float)))
-                : bgfx::copy(positions, sizeof(positions)), layout);
+                : bgfx::copy(positions, sizeof(positions)), layout, unusedStorage ? BGFX_BUFFER_COMPUTE_READ : BGFX_BUFFER_NONE);
         }
         if (dynamic && !vertex)
         {
@@ -142,6 +150,11 @@ int main(int argc, char** argv)
         bgfx::setViewRect(1, 0, 0, 64, 64);
         bgfx::setViewClear(1, BGFX_CLEAR_COLOR, 0xa04020ff + (uint32_t(sequence) << 8));
         bgfx::touch(1);
+        if (unusedStorage)
+        {
+            bgfx::setBuffer(1, geometry.vertices, bgfx::Access::Read);
+            healthy.draw(program, 1);
+        }
         const char* aShots[] = {"a-failure", "a-retry", "a-recreate"};
         const char* bShots[] = {"b-failure", "b-retry", "b-recreate"};
         bgfx::requestScreenShot(BGFX_INVALID_HANDLE, aShots[sequence]);
@@ -211,6 +224,7 @@ int main(int argc, char** argv)
     fprintf(stderr, "BUFFER_TEST original=%u recreated=%u\n", unsigned(originalHandle), unsigned(targetId(geometry)));
     frame(geometry, dynamic && upload ? 2 : 1);
     geometry.destroy();
+    healthy.destroy();
     bgfx::destroy(program);
     bgfx::destroy(targetB);
     bgfx::shutdown();

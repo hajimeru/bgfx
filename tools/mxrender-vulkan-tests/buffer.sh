@@ -20,7 +20,7 @@ if [ "$#" = 0 ]; then
     set -- static-vertex:control static-index:control dynamic-vertex:control dynamic-index:control \
         static-vertex:create static-index:allocate static-vertex:bind static-index:staging static-vertex:map \
         dynamic-vertex:create dynamic-index:allocate dynamic-index:bind dynamic-vertex:staging dynamic-index:map \
-        dedicated-dynamic-vertex:staging dedicated-dynamic-index:map
+        dedicated-dynamic-vertex:staging dedicated-dynamic-index:map unused-storage-vertex:create
 fi
 failures=0
 for entry; do

@@ -71,6 +71,7 @@ int main(int argc, char** argv)
     const Window anchor = XCreateSimpleWindow(display, root, 0, 0, 16, 16, 0, 0, 0);
     const Window window = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
     const Window second = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    Window replacement = None;
     XMapWindow(display, window);
     XMapWindow(display, second);
     XSync(display, False);
@@ -88,7 +89,7 @@ int main(int argc, char** argv)
     init.resolution.height = 16;
     if (std::strcmp(mode, "resize-flip-after") == 0
         || (std::strncmp(mode, "fault-", 6) == 0 && std::strcmp(mode, "fault-bind-flip-before") != 0
-            && std::strcmp(mode, "fault-mainrestore-before") != 0))
+            && std::strcmp(mode, "fault-mainrestore-before") != 0 && !std::getenv("MXR_EGL_TEST_FLIP_BEFORE")))
         init.resolution.reset |= BGFX_RESET_FLIP_AFTER_RENDER;
     if (0 == std::strcmp(mode, "fault-init"))
     {
@@ -138,7 +139,56 @@ int main(int argc, char** argv)
     const auto queryTarget = control ? defaultFb : windowFb;
     const uint16_t querySize = control ? 16 : 64;
 
-    if (std::strncmp(mode, "resize", 6) == 0)
+    if (std::strcmp(mode, "window-extent") == 0)
+    {
+        void* const native = reinterpret_cast<void*>(window);
+        void* const other = reinterpret_cast<void*>(second);
+        const uint32_t firstGeneration = bgfx::getWindowFrameBufferGeneration(windowFb, native);
+        if (!firstGeneration) return 40;
+        XMoveWindow(display, second, 140, 0);
+        touch(1, windowFb, 64, 0xa02030ff);
+        touch(2, secondFb, 64, 0x10b030ff);
+        bgfx::frame();
+        bgfx::frame();
+
+        XResizeWindow(display, window, 96, 96);
+        XSync(display, False);
+        if (bgfx::resizeWindowFrameBuffer(windowFb, other, 96, 96)
+         || bgfx::resizeWindowFrameBuffer(windowFb, native, 0, 0)) return 41;
+        if (!bgfx::resizeWindowFrameBuffer(windowFb, native, 80, 80)
+         || !bgfx::resizeWindowFrameBuffer(windowFb, native, 96, 96)) return 42;
+        if (bgfx::getWindowFrameBufferGeneration(windowFb, native) != firstGeneration) return 43;
+        touch(1, windowFb, 96, 0x2040c0ff);
+        touch(2, secondFb, 64, 0x10b030ff);
+        bgfx::requestScreenShot(windowFb, "grown-window");
+        bgfx::requestScreenShot(secondFb, "unchanged-window");
+        bgfx::frame();
+        bgfx::frame();
+
+        // Consume one more old-generation command before destruction and then
+        // create a new native generation, possibly using the same slot.
+        if (!bgfx::resizeWindowFrameBuffer(windowFb, native, 83, 83)) return 44;
+        bgfx::setViewFrameBuffer(1, defaultFb);
+        bgfx::destroy(windowFb);
+        bgfx::frame();
+        bgfx::frame();
+        replacement = XCreateSimpleWindow(display, root, 0, 0, 48, 48, 0, 0, 0);
+        XUnmapWindow(display, window);
+        XMapWindow(display, replacement);
+        XSync(display, False);
+        void* const replacementNative = reinterpret_cast<void*>(replacement);
+        windowFb = bgfx::createFrameBuffer(replacementNative, 48, 48);
+        const uint32_t newGeneration = bgfx::getWindowFrameBufferGeneration(windowFb, replacementNative);
+        if (!newGeneration || newGeneration == firstGeneration) return 45;
+        if (bgfx::resizeWindowFrameBuffer(windowFb, native, 83, 83)) return 46;
+        touch(1, windowFb, 48, 0xe04010ff);
+        bgfx::requestScreenShot(windowFb, "new-generation");
+        bgfx::frame();
+        bgfx::frame();
+        std::fprintf(stderr, "CHECK resize preserved generation=%u and replaced generation=%u\n",
+                     firstGeneration, newGeneration);
+    }
+    else if (std::strncmp(mode, "resize", 6) == 0)
     {
         const auto original = bgfx::createFrameBuffer(64, 64, bgfx::TextureFormat::RGBA8);
         if (!bgfx::isValid(original)) return 6;
@@ -197,11 +247,22 @@ int main(int argc, char** argv)
     {
         auto mark = reinterpret_cast<void (*)(uintptr_t, int)>(dlsym(RTLD_DEFAULT, "mxrEglTestFrame"));
         if (mark == nullptr) return 22;
-        const bool testDraw = 0 == std::strncmp(mode, "fault-draw", 10);
-        const bool testDownload = 0 == std::strcmp(mode, "fault-download");
-        const bool testResource = 0 == std::strcmp(mode, "fault-pre");
+        const bool loseGl = 0 == std::strncmp(mode, "fault-lost-gl", 13);
+        const bool testDraw = 0 == std::strncmp(mode, "fault-draw", 10) || loseGl;
+        const bool incompleteFbo = nullptr != std::getenv("MXR_EGL_TEST_INCOMPLETE_FBO");
+        const bool testDownload = 0 == std::strcmp(mode, "fault-download")
+            || 0 == std::strcmp(mode, "fault-lost-readback");
+        const bool testTextureStorage = 0 == std::strcmp(mode, "fault-texture-storage")
+            || 0 == std::strcmp(mode, "fault-texture-name");
+        const bool testResource = 0 == std::strcmp(mode, "fault-pre") || 0 == std::strcmp(mode, "fault-status")
+            || testTextureStorage;
         const bool testDestroy = 0 == std::strcmp(mode, "fault-post");
-        const bool testRtt = 0 == std::strcmp(mode, "fault-rtt");
+        const bool testTextureUpdate = 0 == std::strcmp(mode, "fault-texture-update");
+        const bool testRefresh = 0 == std::strncmp(mode, "fault-refresh", 13);
+        const bool testMsaaSetup = 0 == std::strncmp(mode, "fault-msaa-", 11);
+        const bool testRtt = 0 == std::strncmp(mode, "fault-rtt", 9) || testTextureUpdate || testRefresh;
+        const bool testRttReadback = 0 == std::strncmp(mode, "fault-rtt-clear", 15) || testTextureUpdate || testRefresh;
+        const bool testRttDepth = 0 == std::strcmp(mode, "fault-rtt-clear-depth");
         const bool unrelatedBlit = 0 == std::strcmp(mode, "fault-bind-blit");
         const bool testCopy = testRtt || unrelatedBlit || 0 == std::strcmp(mode, "fault-copy");
         const bool loseScreenshotContext = 0 == std::strcmp(mode, "fault-shotlost");
@@ -270,6 +331,7 @@ int main(int argc, char** argv)
         bgfx::TextureHandle staging = BGFX_INVALID_HANDLE;
         bgfx::TextureHandle image = BGFX_INVALID_HANDLE;
         uint8_t pixels[16 * 16 * 4];
+        uint8_t rewrittenPixels[sizeof(pixels)] = {};
         std::memset(pixels, 0x5a, sizeof(pixels));
         uint8_t upload[sizeof(pixels)];
         uint8_t borrowedUpload[sizeof(pixels)];
@@ -281,7 +343,18 @@ int main(int argc, char** argv)
         bgfx::TextureHandle borrowedTexture = BGFX_INVALID_HANDLE;
         if (testDestroy || testCompute || testCopy || recoverMain)
         {
-            offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
+            if (testRttDepth)
+            {
+                bgfx::Attachment attachments[2];
+                attachments[0].init(bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_RT));
+                attachments[1].init(bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT),
+                                    bgfx::Access::Write, 0, 1, 0, BGFX_RESOLVE_NONE);
+                offscreen = bgfx::createFrameBuffer(2, attachments, true);
+            }
+            else
+            {
+                offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
+            }
             if (testCompute)
             {
                 image = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
@@ -291,7 +364,7 @@ int main(int argc, char** argv)
             touch(0, offscreen, 16);
             bgfx::frame();
         }
-        if (testResource || testCopy || testDownload || recoverMain)
+        if (testResource || testCopy || testDownload || recoverMain || loseGl)
         {
             staging = bgfx::createTexture2D(16, 16, false, 1, bgfx::TextureFormat::RGBA8,
                                             BGFX_TEXTURE_READ_BACK | BGFX_TEXTURE_BLIT_DST);
@@ -300,6 +373,7 @@ int main(int argc, char** argv)
         const bool repeat = nullptr != std::getenv("MXR_EGL_TEST_REPEAT");
         const auto sampler = bgfx::createUniform("s_faultInput", bgfx::UniformType::Sampler);
         const int frames = timerPool ? 520 : occPool ? 260 : repeat || deferredUpload ? 6 : 4;
+        const int restoredReadbackFrame = testRefresh && repeat ? frames : 3;
         uint32_t lastArmedFrame = 0;
         for (int frame = 1; frame <= frames; ++frame)
         {
@@ -338,24 +412,56 @@ int main(int argc, char** argv)
                 bgfx::requestScreenShot(secondFb, "restored-b");
             }
             if (intervalResize && frame == 1) bgfx::reset(16, 16, BGFX_RESET_VSYNC | BGFX_RESET_FLIP_AFTER_RENDER);
-            if (0 == std::strcmp(mode, "fault-resolve"))
+            if (testRefresh && frame == 1) bgfx::reset(20, 20, BGFX_RESET_FLIP_AFTER_RENDER);
+            if (testMsaaSetup || 0 == std::strcmp(mode, "fault-resolve"))
             {
                 if (frame == 1) bgfx::reset(16, 16, BGFX_RESET_MSAA_X4 | BGFX_RESET_FLIP_AFTER_RENDER);
                 touch(0, defaultFb, 16);
+                if (testMsaaSetup && frame == 2)
+                    bgfx::requestScreenShot(defaultFb, "msaa-restored-main");
             }
             if (testResource && frame == 1)
             {
-                offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
+                const uint64_t flags = testTextureStorage ? BGFX_TEXTURE_BLIT_DST : 0;
+                offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8, flags);
                 touch(0, offscreen, 16);
+                if (testTextureStorage)
+                    bgfx::blit(1, bgfx::getTexture(offscreen), 0, 0, staging, 0, 0, 16, 16);
                 bgfx::blit(1, staging, 0, 0, bgfx::getTexture(offscreen), 0, 0, 16, 16);
                 bgfx::readTexture(staging, pixels);
             }
-            if (testDownload && frame == 1)
+            if (testTextureStorage && frame == 2)
+            {
+                bgfx::setViewFrameBuffer(0, defaultFb);
+                bgfx::destroy(offscreen);
+                offscreen = bgfx::createFrameBuffer(16, 16, bgfx::TextureFormat::RGBA8);
+                touch(0, offscreen, 16, 0x1010e0ff);
+                bgfx::blit(1, staging, 0, 0, bgfx::getTexture(offscreen), 0, 0, 16, 16);
+                bgfx::readTexture(staging, rewrittenPixels);
+            }
+            if ((testDownload || loseGl) && frame == 1)
                 bgfx::readTexture(staging, pixels);
             if (testCopy)
             {
-                if (!testRtt || frame != 2) touch(0, offscreen, 16, 0x1010e0ff);
+                if (testTextureUpdate && frame <= 3)
+                {
+                    uint8_t color[16 * 16 * 4];
+                    constexpr uint8_t rgba[] = {0x10, 0x10, 0xe0, 0xff};
+                    for (unsigned i = 0; i < sizeof(color); i += sizeof(rgba))
+                        std::memcpy(color + i, rgba, sizeof(rgba));
+                    const uint16_t width = frame == 2 ? 8 : 16;
+                    bgfx::updateTexture2D(bgfx::getTexture(offscreen), 0, 0, 0, 0, width, 16, bgfx::copy(color, width * 16 * 4));
+                }
+                else if (!testTextureUpdate && (!testRtt || frame != 2 || testRefresh))
+                {
+                    touch(0, offscreen, 16, 0x1010e0ff);
+                    if (testRttDepth)
+                        bgfx::setViewClear(0, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH | BGFX_CLEAR_STENCIL,
+                                           0x1010e0ff, 0.4f, 3);
+                }
                 bgfx::blit(1, staging, 0, 0, bgfx::getTexture(offscreen), 0, 0, 16, 16);
+                if (testRttReadback && frame == 1) bgfx::readTexture(staging, pixels);
+                if (testRttReadback && frame == restoredReadbackFrame) bgfx::readTexture(staging, rewrittenPixels);
             }
             touch(1, windowFb, 64);
             touch(2, secondFb, 64, 0xe04010ff + (repeat ? uint32_t(frame - 1) << 8 : 0));
@@ -402,7 +508,7 @@ int main(int argc, char** argv)
                 bgfx::setImage(0, image, 0, bgfx::Access::Write, bgfx::TextureFormat::RGBA8);
                 bgfx::dispatch(0, compute, 1, 1, 1);
             }
-            if (testDraw)
+            if (testDraw && (!incompleteFbo || frame == 1))
             {
                 bgfx::setVertexBuffer(0, buffer);
                 bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
@@ -416,11 +522,18 @@ int main(int argc, char** argv)
                     bgfx::destroy(offscreen);
                     offscreen = BGFX_INVALID_HANDLE;
                 }
-                if (testMain || 0 == std::strcmp(mode, "fault-resolve"))
+                if (testMain || testMsaaSetup || 0 == std::strcmp(mode, "fault-resolve"))
                     bgfx::requestScreenShot(defaultFb, "fault-main-target");
                 bgfx::requestScreenShot(windowFb, "fault-a");
                 bgfx::requestScreenShot(secondFb, "fault-b");
             }
+            if (incompleteFbo && !testRttReadback && frame == 2)
+            {
+                bgfx::requestScreenShot(windowFb, "fbo-restored-a");
+                bgfx::requestScreenShot(secondFb, "fbo-restored-b");
+            }
+            if (testRttReadback && frame == restoredReadbackFrame)
+                bgfx::requestScreenShot(windowFb, "rtt-restored-a");
             if (repeat)
             {
                 char token[32];
@@ -443,6 +556,13 @@ int main(int argc, char** argv)
             }
         }
         mark(window, -1);
+        if (testRttReadback || testTextureStorage)
+        {
+            constexpr uint8_t expected[] = {0x10, 0x10, 0xe0, 0xff};
+            for (unsigned i = 0; i < sizeof(rewrittenPixels); i += sizeof(expected))
+                if (0 != std::memcmp(rewrittenPixels + i, expected, sizeof(expected))) return 43;
+            std::fprintf(stderr, "CHECK rewritten RTT readback matches pixels\n");
+        }
         if (deferredUpload)
         {
             for (uint8_t value : uploadedPixels) if (value != 0x6b) return 42;
@@ -646,6 +766,7 @@ int main(int argc, char** argv)
     bgfx::shutdown();
     if (0 == std::strcmp(mode, "fallback-after"))
         bgfx::trace(__FILE__, __LINE__, "after callback: %s", "88% {teardown}");
+    if (replacement != None) XDestroyWindow(display, replacement);
     XDestroyWindow(display, second);
     XDestroyWindow(display, window);
     XDestroyWindow(display, anchor);

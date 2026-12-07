@@ -17,6 +17,12 @@ static PFN_vkCmdDraw draw;
 static PFN_vkCmdDrawIndexed draw_indexed;
 static PFN_vkCmdDispatch dispatch;
 static PFN_vkQueuePresentKHR present;
+static PFN_vkCreateShaderModule create_shader;
+static PFN_vkCreatePipelineLayout create_pipeline_layout;
+static PFN_vkCreatePipelineCache create_pipeline_cache;
+static PFN_vkCreateGraphicsPipelines create_graphics;
+static PFN_vkCreateComputePipelines create_compute;
+static PFN_vkCmdBindPipeline bind_pipeline;
 static unsigned failures;
 static unsigned live_pools;
 
@@ -30,6 +36,72 @@ static VkResult fail(const char* operation, VkResult result)
 {
     fprintf(stderr, "DESC_TEST fault=%s result=%d\n", operation, result);
     return result;
+}
+
+static int fail_pipeline_operation(const char* operation)
+{
+    if (failures || !armed(operation))
+        return 0;
+    ++failures;
+    return 1;
+}
+
+static VkResult create_shader_hook(VkDevice device, const VkShaderModuleCreateInfo* info,
+                                  const VkAllocationCallbacks* allocator, VkShaderModule* shader)
+{
+    if (fail_pipeline_operation("shader"))
+        return fail("shader", VK_ERROR_OUT_OF_HOST_MEMORY);
+    return create_shader(device, info, allocator, shader);
+}
+
+static VkResult create_pipeline_layout_hook(VkDevice device, const VkPipelineLayoutCreateInfo* info,
+                                           const VkAllocationCallbacks* allocator, VkPipelineLayout* layout)
+{
+    if (fail_pipeline_operation("layout"))
+        return fail("layout", VK_ERROR_OUT_OF_HOST_MEMORY);
+    return create_pipeline_layout(device, info, allocator, layout);
+}
+
+static VkResult create_pipeline_cache_hook(VkDevice device, const VkPipelineCacheCreateInfo* info,
+                                          const VkAllocationCallbacks* allocator, VkPipelineCache* cache)
+{
+    if (fail_pipeline_operation("cache"))
+        return fail("cache", VK_ERROR_OUT_OF_HOST_MEMORY);
+    return create_pipeline_cache(device, info, allocator, cache);
+}
+
+static VkResult create_graphics_hook(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                    const VkGraphicsPipelineCreateInfo* infos,
+                                    const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    if (fail_pipeline_operation("pipeline"))
+    {
+        memset(pipelines, 0, count * sizeof(*pipelines));
+        return fail("pipeline", VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    return create_graphics(device, cache, count, infos, allocator, pipelines);
+}
+
+static VkResult create_compute_hook(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                   const VkComputePipelineCreateInfo* infos,
+                                   const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    if (fail_pipeline_operation("pipeline"))
+    {
+        memset(pipelines, 0, count * sizeof(*pipelines));
+        return fail("pipeline", VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    return create_compute(device, cache, count, infos, allocator, pipelines);
+}
+
+static void bind_pipeline_hook(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
+{
+    if (!pipeline)
+    {
+        fprintf(stderr, "DESC_TEST invalid-pipeline\n");
+        abort();
+    }
+    bind_pipeline(cmd, point, pipeline);
 }
 
 static VkResult allocate_sets_hook(VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets)
@@ -152,6 +224,12 @@ static PFN_vkVoidFunction get_device_proc_hook(VkDevice device, const char* name
     WRAP(vkCmdDrawIndexed, draw_indexed)
     WRAP(vkCmdDispatch, dispatch)
     WRAP(vkQueuePresentKHR, present)
+    WRAP(vkCreateShaderModule, create_shader)
+    WRAP(vkCreatePipelineLayout, create_pipeline_layout)
+    WRAP(vkCreatePipelineCache, create_pipeline_cache)
+    WRAP(vkCreateGraphicsPipelines, create_graphics)
+    WRAP(vkCreateComputePipelines, create_compute)
+    WRAP(vkCmdBindPipeline, bind_pipeline)
 #undef WRAP
     return proc;
 }

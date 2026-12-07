@@ -1346,6 +1346,14 @@ namespace bgfx { namespace gl
 			}
 		}
 
+		void invalidateValues()
+		{
+			m_uniformiCacheMap.clear();
+			m_uniformf4CacheMap.clear();
+			m_uniformf3x3CacheMap.clear();
+			m_uniformf4x4CacheMap.clear();
+		}
+
 	private:
 		GLuint m_currentProgram;
 
@@ -1402,12 +1410,18 @@ namespace bgfx { namespace gl
 
 	struct IndexBufferGL
 	{
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		uint32_t m_replayWriteFault = 0;
+#endif
 		void create(uint32_t _size, void* _data, uint16_t _flags)
 		{
 			m_size  = _size;
 			m_flags = _flags;
 
 			GL_CHECK(glGenBuffers(1, &m_id) );
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+			if (!allowEglGlCall() ) return;
+#endif
 			BX_ASSERT(0 != m_id, "Failed to generate buffer id.");
 			GL_CHECK(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_id) );
 			GL_CHECK(glBufferData(GL_ELEMENT_ARRAY_BUFFER
@@ -1440,13 +1454,16 @@ namespace bgfx { namespace gl
 
 		void destroy();
 
-		GLuint m_id;
+		GLuint m_id = 0;
 		uint32_t m_size;
 		uint16_t m_flags;
 	};
 
 	struct VertexBufferGL
 	{
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		uint32_t m_replayWriteFault = 0;
+#endif
 		void create(uint32_t _size, void* _data, VertexLayoutHandle _layoutHandle, uint16_t _flags)
 		{
 			m_size = _size;
@@ -1456,6 +1473,9 @@ namespace bgfx { namespace gl
 			m_target = drawIndirect ? GL_DRAW_INDIRECT_BUFFER : GL_ARRAY_BUFFER;
 
 			GL_CHECK(glGenBuffers(1, &m_id) );
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+			if (!allowEglGlCall() ) return;
+#endif
 			BX_ASSERT(0 != m_id, "Failed to generate buffer id.");
 			GL_CHECK(glBindBuffer(m_target, m_id) );
 			GL_CHECK(glBufferData(m_target
@@ -1488,7 +1508,7 @@ namespace bgfx { namespace gl
 
 		void destroy();
 
-		GLuint m_id;
+		GLuint m_id = 0;
 		GLenum m_target;
 		uint32_t m_size;
 		VertexLayoutHandle m_layoutHandle;
@@ -1511,7 +1531,7 @@ namespace bgfx { namespace gl
 		}
 
 		bool init(GLenum _target, uint32_t _width, uint32_t _height, uint32_t _depth, uint8_t _numMips, uint64_t _flags, uint64_t _external = 0);
-		void create(const Memory* _mem, uint64_t _flags, uint8_t _skip, uint64_t _external = 0);
+		void create(uint16_t _index, const Memory* _mem, uint64_t _flags, uint8_t _skip, uint64_t _external = 0);
 		void destroy();
 		void overrideInternal(uintptr_t _ptr);
 		void update(uint8_t _side, uint8_t _mip, const Rect& _rect, uint16_t _z, uint16_t _depth, uint16_t _pitch, const Memory* _mem);
@@ -1578,6 +1598,9 @@ namespace bgfx { namespace gl
 		GLuint m_id;
 		GLenum m_type;
 		uint32_t m_hash;
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		uint32_t m_creationFault = 0;
+#endif
 	};
 
 	struct FrameBufferGL
@@ -1606,6 +1629,17 @@ namespace bgfx { namespace gl
 		uint8_t  m_num;
 		uint8_t  m_numTh;
 		bool     m_needPresent;
+#if BGFX_USE_WGL
+		uint32_t wglOutputFault(uint32_t _frame) const
+		{
+			return NULL == m_swapChain || _frame == m_wglFaultFrame ? m_wglOutputFault : 0;
+		}
+
+		uint32_t m_wglOutputFault = 0;
+		uint32_t m_wglFaultFrame = 0;
+		uint32_t m_wglWindowGeneration = 0;
+		uintptr_t m_wglNativeWindow = 0;
+#endif
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 		bool     m_eglFrameFailed = false;
 		bool     m_eglDebugCallback = false;
@@ -1614,8 +1648,6 @@ namespace bgfx { namespace gl
 		uint32_t m_eglLastPresentFault = 0;
 		uint32_t m_eglWindowGeneration = 0;
 		uintptr_t m_eglNativeWindow = 0;
-		uint8_t  m_eglFailureStreak = 0;
-		uint8_t  m_eglPresentFailures = 0;
 #endif
 		Attachment m_attachment[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
 	};
@@ -1624,14 +1656,23 @@ namespace bgfx { namespace gl
 	{
 		ProgramGL()
 			: m_id(0)
+			, m_unboundUsedAttrib{}
+			, m_usedCount(0)
+			, m_used{}
+			, m_attributes{}
+			, m_instanceData{}
+			, m_instanceOffset{}
+			, m_sampler{}
+			, m_numSamplers(0)
 			, m_constantBuffer(NULL)
+			, m_predefined{}
 			, m_numPredefined(0)
 		{
 			m_instanceData[0] = -1;
 		}
 
-		void create(const ShaderGL& _vsh, const ShaderGL& _fsh);
-		void destroy();
+		bool create(const ShaderGL& _vsh, const ShaderGL* _fsh, uint64_t _cacheId);
+		void destroy(bool _contextAvailable = true);
 		void init();
 
 		void bindAttributesBegin();
@@ -1657,6 +1698,9 @@ namespace bgfx { namespace gl
 		UniformBuffer* m_constantBuffer;
 		PredefinedUniform m_predefined[PredefinedUniform::Count];
 		uint8_t m_numPredefined;
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+		uint32_t m_creationFault = 0;
+#endif
 	};
 
 	struct TimerQueryGL
@@ -1750,6 +1794,19 @@ namespace bgfx { namespace gl
 				m_result[query.m_resultIdx].clearSample();
 			}
 		}
+
+#if BGFX_USE_WGL
+		void cancel(uint32_t _idx)
+		{
+			if (UINT32_MAX != _idx)
+			{
+				Query& query = m_query[_idx];
+				query.m_ready = true;
+				query.m_valid = false;
+				m_result[query.m_resultIdx].clearSample();
+			}
+		}
+#endif
 
 		bool update()
 		{

@@ -100,6 +100,30 @@
       "description": "Recover EGL resource work and Vulkan window and buffer failures",
       "dependency": "bgfx",
       "commit": "8f17eff93026b0d497cf74b60d62ac32c02fa80a"
+    },
+    {
+      "description": "Bound EGL resource replay and protect dependent outputs",
+      "dependency": "bgfx",
+      "patch": "0013-Bound-EGL-resource-replay-and-protect-dependent-outputs.patch",
+      "sha256": "e72da349d55e00708f59d0d9375ffc4779c4ff78270573c36c3d7c0599951b47"
+    },
+    {
+      "description": "Isolate rejected OpenGL draw inputs",
+      "dependency": "bgfx",
+      "patch": "0014-Isolate-rejected-OpenGL-draw-inputs.patch",
+      "sha256": "8e3f64a800137a6f4e8ed76dbcbab059f8a564bde2771a0adbf885cd7123f5a5"
+    },
+    {
+      "description": "Contain graphics failures and recover window output",
+      "dependency": "bgfx",
+      "patch": "0015-Contain-graphics-failures-and-recover-window-output.patch",
+      "sha256": "4904d74559572f1868994a7a8e4c8590bc9908057fa57fd2fa375a65d948f278"
+    },
+    {
+      "description": "Report OpenGL startup through the active context",
+      "dependency": "bgfx",
+      "patch": "0016-Report-OpenGL-startup-through-the-active-context.patch",
+      "sha256": "dc46f141eba7e2a7f2dfe35e839f792a1e3537518b5f03f558725675ea1d3e34"
     }
   ]
 }

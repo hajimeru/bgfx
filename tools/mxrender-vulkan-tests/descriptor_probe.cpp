@@ -29,6 +29,8 @@ int main(int argc, char** argv)
     const char* mode = argv[2];
     const bool graphics = std::strcmp(workload, "graphics") == 0;
     const bool compute = std::strcmp(workload, "compute") == 0;
+    const bool recreateProgram = std::strcmp(mode, "shader") == 0 || std::strcmp(mode, "layout") == 0;
+    const bool coldCompute = compute && std::strcmp(mode, "pipeline") == 0;
     Display* display = XOpenDisplay(nullptr);
     if (!display)
         return 2;
@@ -62,11 +64,13 @@ int main(int argc, char** argv)
         layout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
         vertices = bgfx::createVertexBuffer(bgfx::copy(triangle, sizeof(triangle)), layout);
         color = bgfx::createUniform("u_probeColor", bgfx::UniformType::Vec4);
-        program = bgfx::createProgram(shader("graphics-v.bin"), shader("graphics-f.bin"), true);
+        if (!recreateProgram)
+            program = bgfx::createProgram(shader("graphics-v.bin"), shader("graphics-f.bin"), true);
     }
     else if (compute)
     {
-        program = bgfx::createProgram(shader("compute.bin"), true);
+        if (!recreateProgram)
+            program = bgfx::createProgram(shader("compute.bin"), true);
         image = bgfx::createTexture2D(4, 4, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_COMPUTE_WRITE);
     }
     else
@@ -85,6 +89,14 @@ int main(int argc, char** argv)
             setenv("MXR_VK_DESCRIPTOR_FRAME", frame == 0 ? "0" : frame == 1 ? "1" : frame == 2 ? "2" : "3", 1);
             std::fprintf(stderr, "DESC_TEST frame=%d\n", frame);
         }
+        if (recreateProgram && (frame == 1 || frame == 2))
+        {
+            if (bgfx::isValid(program))
+                bgfx::destroy(program);
+            program = graphics
+                ? bgfx::createProgram(shader("graphics-v.bin"), shader("graphics-f.bin"), true)
+                : bgfx::createProgram(shader("compute.bin"), true);
+        }
         bgfx::setViewRect(0, 0, 0, 80, 60);
         bgfx::setViewClear(0, BGFX_CLEAR_COLOR, 0x202020ff);
         bgfx::touch(0);
@@ -97,21 +109,23 @@ int main(int argc, char** argv)
             : frame == 1 && std::strcmp(mode, "reuse") == 0 ? 2 : 1;
         for (int item = 0; item < count; ++item)
         {
-            if (graphics)
+            if (graphics && bgfx::isValid(program))
             {
                 constexpr float rgba[] = {0.3f, 0.6f, 0.9f, 1.0f};
                 bgfx::setUniform(color, rgba);
                 bgfx::setVertexBuffer(0, vertices);
-                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+                const bool alternatePipeline = frame >= 1
+                    && (std::strcmp(mode, "pipeline") == 0 || std::strcmp(mode, "cache") == 0);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | (alternatePipeline ? 0 : BGFX_STATE_WRITE_A));
                 const bgfx::ViewId view = item == 1 && std::strcmp(mode, "reuse") == 0 ? 1 : 0;
                 bgfx::submit(view, program);
             }
-            else if (compute)
+            else if (compute && bgfx::isValid(program) && (!coldCompute || frame >= 1))
             {
                 bgfx::setImage(0, image, 0, bgfx::Access::Write);
                 bgfx::dispatch(2, program, 1, 1, 1);
             }
-            else
+            else if (!graphics && !compute)
             {
                 bgfx::dbgTextClear();
                 bgfx::dbgTextPrintf(1, 1, 0x0f, "Test BGFX descriptor");

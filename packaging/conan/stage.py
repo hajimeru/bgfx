@@ -23,6 +23,10 @@ PATCHES = (
     "0010-Retain-context-addresses-and-mark-truncated-fallback-logs.patch",
     "0011-Contain-rendering-faults-and-retire-Vulkan-swapchains.patch",
     "0012-Recover-EGL-resource-work-and-Vulkan-window-and-buffer-failures.patch",
+    "0013-Bound-EGL-resource-replay-and-protect-dependent-outputs.patch",
+    "0014-Isolate-rejected-OpenGL-draw-inputs.patch",
+    "0015-Contain-graphics-failures-and-recover-window-output.patch",
+    "0016-Report-OpenGL-startup-through-the-active-context.patch",
 )
 
 

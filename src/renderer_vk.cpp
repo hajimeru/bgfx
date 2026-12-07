@@ -1227,6 +1227,8 @@ VK_IMPORT_DEVICE
 
 	struct TextureVK;
 
+	static thread_local uint32_t s_vkFaultSerial;
+
 	struct RendererContextVK : public RendererContextI
 	{
 		RendererContextVK()
@@ -2310,8 +2312,12 @@ VK_IMPORT_DEVICE
 
 				if (VK_SUCCESS != result)
 				{
-					BX_TRACE("Init error: vkCreatePipelineCache failed %d: %s.", result, getName(result) );
-					goto error;
+					m_pipelineCache = VK_NULL_HANDLE;
+					reportResourceFailure("vkCreatePipelineCache (renderer)", result, "resource", "continue-without-cache");
+					if (VK_ERROR_DEVICE_LOST == result)
+					{
+						goto error;
+					}
 				}
 			}
 
@@ -2573,11 +2579,13 @@ VK_IMPORT_DEVICE
 
 		void createIndexBuffer(IndexBufferHandle _handle, const Memory* _mem, uint16_t _flags) override
 		{
-			m_indexBuffers[_handle.idx].create(m_commandBuffer, _mem->size, _mem->data, _flags, false);
+			createIndexBufferResource(_handle, _mem->size, _mem->data, _flags);
 		}
 
 		void destroyIndexBuffer(IndexBufferHandle _handle) override
 		{
+			invalidateBindingDescriptors();
+			setBindingRejected(m_rejectedIndexBindings[_handle.idx], false);
 			m_indexBuffers[_handle.idx].destroy();
 		}
 
@@ -2594,43 +2602,60 @@ VK_IMPORT_DEVICE
 
 		void createVertexBuffer(VertexBufferHandle _handle, const Memory* _mem, VertexLayoutHandle _layoutHandle, uint16_t _flags) override
 		{
-			m_vertexBuffers[_handle.idx].create(m_commandBuffer, _mem->size, _mem->data, _layoutHandle, _flags);
+			createVertexBufferResource(_handle, _mem->size, _mem->data, _layoutHandle, _flags);
 		}
 
 		void destroyVertexBuffer(VertexBufferHandle _handle) override
 		{
+			invalidateBindingDescriptors();
+			setBindingRejected(m_rejectedVertexBindings[_handle.idx], false);
 			m_vertexBuffers[_handle.idx].destroy();
 		}
 
 		void createDynamicIndexBuffer(IndexBufferHandle _handle, uint32_t _size, uint16_t _flags) override
 		{
-			m_indexBuffers[_handle.idx].create(m_commandBuffer, _size, NULL, _flags, false);
+			createIndexBufferResource(_handle, _size, NULL, _flags);
 		}
 
 		void updateDynamicIndexBuffer(IndexBufferHandle _handle, uint32_t _offset, uint32_t _size, const Memory* _mem) override
 		{
-			m_indexBuffers[_handle.idx].update(m_commandBuffer, _offset, bx::min<uint32_t>(_size, _mem->size), _mem->data);
+			BufferVK& buffer = m_indexBuffers[_handle.idx];
+			buffer.update(m_commandBuffer, _offset, bx::min<uint32_t>(_size, _mem->size), _mem->data);
+			setBindingRejected(m_rejectedIndexBindings[_handle.idx], !buffer.isUsable() );
 		}
 
 		void destroyDynamicIndexBuffer(IndexBufferHandle _handle) override
 		{
-			m_indexBuffers[_handle.idx].destroy();
+			destroyIndexBuffer(_handle);
 		}
 
 		void createDynamicVertexBuffer(VertexBufferHandle _handle, uint32_t _size, uint16_t _flags) override
 		{
-			VertexLayoutHandle layoutHandle = BGFX_INVALID_HANDLE;
-			m_vertexBuffers[_handle.idx].create(m_commandBuffer, _size, NULL, layoutHandle, _flags);
+			createVertexBufferResource(_handle, _size, NULL, BGFX_INVALID_HANDLE, _flags);
 		}
 
 		void updateDynamicVertexBuffer(VertexBufferHandle _handle, uint32_t _offset, uint32_t _size, const Memory* _mem) override
 		{
-			m_vertexBuffers[_handle.idx].update(m_commandBuffer, _offset, bx::min<uint32_t>(_size, _mem->size), _mem->data);
+			BufferVK& buffer = m_vertexBuffers[_handle.idx];
+			buffer.update(m_commandBuffer, _offset, bx::min<uint32_t>(_size, _mem->size), _mem->data);
+			setBindingRejected(m_rejectedVertexBindings[_handle.idx], !buffer.isUsable() );
 		}
 
 		void destroyDynamicVertexBuffer(VertexBufferHandle _handle) override
 		{
-			m_vertexBuffers[_handle.idx].destroy();
+			destroyVertexBuffer(_handle);
+		}
+
+		void createIndexBufferResource(IndexBufferHandle _handle, uint32_t _size, void* _data, uint16_t _flags)
+		{
+			const VkResult result = m_indexBuffers[_handle.idx].create(m_commandBuffer, _size, _data, _flags, false);
+			setBindingRejected(m_rejectedIndexBindings[_handle.idx], VK_SUCCESS != result);
+		}
+
+		void createVertexBufferResource(VertexBufferHandle _handle, uint32_t _size, void* _data, VertexLayoutHandle _layout, uint16_t _flags)
+		{
+			const VkResult result = m_vertexBuffers[_handle.idx].create(m_commandBuffer, _size, _data, _layout, _flags);
+			setBindingRejected(m_rejectedVertexBindings[_handle.idx], VK_SUCCESS != result);
 		}
 
 		void createShader(ShaderHandle _handle, const Memory* _mem) override
@@ -2655,7 +2680,10 @@ VK_IMPORT_DEVICE
 
 		void* createTexture(TextureHandle _handle, const Memory* _mem, uint64_t _flags, uint8_t _skip, uint64_t _external) override
 		{
-			return m_textures[_handle.idx].create(m_commandBuffer, _mem, _flags, _skip, _external);
+			TextureVK& texture = m_textures[_handle.idx];
+			void* ptr = texture.create(m_commandBuffer, _mem, _flags, _skip, _external);
+			setBindingRejected(m_rejectedTextureBindings[_handle.idx], !texture.isUsable() );
+			return ptr;
 		}
 
 		void updateTexture(TextureHandle _handle, uint8_t _side, uint8_t _mip, const Rect& _rect, uint16_t _z, uint16_t _depth, uint16_t _pitch, const Memory* _mem) override
@@ -2671,6 +2699,11 @@ VK_IMPORT_DEVICE
 		void readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip) override
 		{
 			TextureVK& texture = m_textures[_handle.idx];
+			if (!texture.isUsable() )
+			{
+				notifyReadbackFailure(_data);
+				return;
+			}
 
 			uint32_t height = bx::max(1, texture.m_height >> _mip);
 			uint32_t pitch  = texture.m_readback.pitch(_mip);
@@ -2751,6 +2784,8 @@ VK_IMPORT_DEVICE
 
 		void destroyTexture(TextureHandle _handle) override
 		{
+			invalidateBindingDescriptors();
+			setBindingRejected(m_rejectedTextureBindings[_handle.idx], false);
 			m_imageViewCache.invalidateWithParent(_handle.idx);
 			m_textures[_handle.idx].destroy();
 		}
@@ -2948,11 +2983,17 @@ VK_IMPORT_DEVICE
 				break;
 
 			case Handle::Shader:
-				setDebugObjectName(m_device, m_shaders[_handle.idx].m_module, "%.*s", _len, _name);
+				if (VK_NULL_HANDLE != m_shaders[_handle.idx].m_module)
+				{
+					setDebugObjectName(m_device, m_shaders[_handle.idx].m_module, "%.*s", _len, _name);
+				}
 				break;
 
 			case Handle::Texture:
-				setDebugObjectName(m_device, m_textures[_handle.idx].m_textureImage, "%.*s", _len, _name);
+				if (m_textures[_handle.idx].isUsable() )
+				{
+					setDebugObjectName(m_device, m_textures[_handle.idx].m_textureImage, "%.*s", _len, _name);
+				}
 
 				if (VK_NULL_HANDLE != m_textures[_handle.idx].m_singleMsaaImage)
 				{
@@ -2995,21 +3036,62 @@ VK_IMPORT_DEVICE
 
 		void submit(Frame* _render, const ClearQuad& _clearQuad, const MipGen& _mipGen, TextVideoMemBlitter& _textVideoMemBlitter) override;
 
-		bool areStorageBuffersUsable(const RenderBind& _renderBind) const
+		void invalidateBindingDescriptors()
 		{
-			for (const Binding& binding : _renderBind.m_bind)
+			if (VK_NULL_HANDLE != m_lastDescriptorSet)
 			{
-				if (kInvalidHandle == binding.m_idx)
+				m_lastDescriptorSet = VK_NULL_HANDLE;
+				m_descriptorSetMap.clear();
+			}
+		}
+
+		void setBindingRejected(bool& _recorded, bool _rejected)
+		{
+			if (_recorded != _rejected)
+			{
+				m_numRejectedBindings += _rejected ? 1 : -1;
+				_recorded = _rejected;
+			}
+		}
+
+		bool areBindingsUsable(ProgramHandle _program, const RenderBind& _renderBind) const
+		{
+			// Resource commands update this count before submission. Healthy draws reuse the descriptor cache directly.
+			if (0 == m_numRejectedBindings || !isValid(_program) )
+			{
+				return true;
+			}
+			const ProgramVK& program = m_program[_program.idx];
+			for (uint32_t stage = 0; stage < BX_COUNTOF(_renderBind.m_bind); ++stage)
+			{
+				const Binding& binding = _renderBind.m_bind[stage];
+				if (kInvalidHandle == binding.m_idx || !isValid(program.m_bindInfo[stage].uniformHandle) )
 				{
 					continue;
 				}
-				if (Binding::VertexBuffer == binding.m_type && !m_vertexBuffers[binding.m_idx].isUsable() )
+				switch (binding.m_type)
 				{
-					return false;
-				}
-				if (Binding::IndexBuffer == binding.m_type && !m_indexBuffers[binding.m_idx].isUsable() )
-				{
-					return false;
+				case Binding::VertexBuffer:
+					if (!m_vertexBuffers[binding.m_idx].isUsable() )
+					{
+						return false;
+					}
+					break;
+				case Binding::IndexBuffer:
+					if (!m_indexBuffers[binding.m_idx].isUsable() )
+					{
+						return false;
+					}
+					break;
+				case Binding::Image:
+				case Binding::Texture:
+					if (!m_textures[binding.m_idx].isUsable() )
+					{
+						return false;
+					}
+					break;
+				default:
+					break;
 				}
 			}
 			return true;
@@ -3038,7 +3120,9 @@ VK_IMPORT_DEVICE
 			m_dbgTextDescriptorsReady = false;
 			const VertexBufferVK& vb = m_vertexBuffers[_blitter.m_vb->handle.idx];
 			const BufferVK& ib = m_indexBuffers[_blitter.m_ib->handle.idx];
-			if (VK_NULL_HANDLE == vb.m_buffer || VK_NULL_HANDLE == ib.m_buffer)
+			if (VK_NULL_HANDLE == vb.m_buffer
+			||  VK_NULL_HANDLE == ib.m_buffer
+			||  !m_textures[_blitter.m_texture.idx].isUsable() )
 			{
 				return;
 			}
@@ -3083,6 +3167,10 @@ VK_IMPORT_DEVICE
 				, _blitter.m_program
 				, 0
 				);
+			if (VK_NULL_HANDLE == pso)
+			{
+				return;
+			}
 			vkCmdBindPipeline(m_commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pso);
 
 			ProgramVK& program = m_program[_blitter.m_program.idx];
@@ -4058,6 +4146,10 @@ VK_IMPORT_DEVICE
 		VkPipeline getPipeline(ProgramHandle _program)
 		{
 			ProgramVK& program = m_program[_program.idx];
+			if (VK_NULL_HANDLE == program.m_pipelineLayout)
+			{
+				return VK_NULL_HANDLE;
+			}
 
 			bx::HashMurmur2A murmur;
 			murmur.begin();
@@ -4088,7 +4180,13 @@ VK_IMPORT_DEVICE
 			cpci.basePipelineHandle = VK_NULL_HANDLE;
 			cpci.basePipelineIndex  = 0;
 
-			VK_CHECK(vkCreateComputePipelines(m_device, m_pipelineCache, 1, &cpci, m_allocatorCb, &pipeline) );
+			const VkResult result = vkCreateComputePipelines(m_device, m_pipelineCache, 1, &cpci, m_allocatorCb, &pipeline);
+			if (VK_SUCCESS != result)
+			{
+				reportResourceFailure("vkCreateComputePipelines", result);
+				vkDestroy(pipeline);
+				return VK_NULL_HANDLE;
+			}
 
 			m_pipelineStateCache.add(hash, pipeline);
 
@@ -4098,6 +4196,10 @@ VK_IMPORT_DEVICE
 		VkPipeline getPipeline(uint64_t _state, uint32_t _rgba, uint64_t _stencil, uint8_t _numStreams, const VertexLayout** _layouts, ProgramHandle _program, uint8_t _numInstanceData)
 		{
 			ProgramVK& program = m_program[_program.idx];
+			if (VK_NULL_HANDLE == program.m_pipelineLayout)
+			{
+				return VK_NULL_HANDLE;
+			}
 
 			_state &= 0
 				| BGFX_STATE_WRITE_MASK
@@ -4315,60 +4417,156 @@ VK_IMPORT_DEVICE
 				}
 			}
 
-			VkPipelineCache cache;
-			VK_CHECK(vkCreatePipelineCache(m_device, &pcci, m_allocatorCb, &cache) );
-
-			VK_CHECK(vkCreateGraphicsPipelines(
-				  m_device
-				, cache
-				, 1
-				, &graphicsPipeline
-				, m_allocatorCb
-				, &pipeline
-				) );
-			m_pipelineStateCache.add(hash, pipeline);
-
-			size_t dataSize;
-			VK_CHECK(vkGetPipelineCacheData(m_device, cache, &dataSize, NULL) );
-
-			if (0 < dataSize)
+			VkPipelineCache cache = VK_NULL_HANDLE;
+			VkResult result = vkCreatePipelineCache(m_device, &pcci, m_allocatorCb, &cache);
+			if (VK_SUCCESS != result)
 			{
-				if (length < dataSize)
-				{
-					cachedData = bx::realloc(g_allocator, cachedData, dataSize);
-				}
-
-				VK_CHECK(vkGetPipelineCacheData(m_device, cache, &dataSize, cachedData) );
-				g_callback->cacheWrite(hash, cachedData, (uint32_t)dataSize);
+				cache = VK_NULL_HANDLE;
+				reportResourceFailure("vkCreatePipelineCache (graphics pipeline)", result, "resource", "continue-without-cache");
 			}
 
-			VK_CHECK(vkMergePipelineCaches(m_device, m_pipelineCache, 1, &cache) );
-			vkDestroy(cache);
+			if (VK_ERROR_DEVICE_LOST != result)
+			{
+				const VkPipelineCache candidateCache = VK_NULL_HANDLE != cache ? cache : m_pipelineCache;
+				result = vkCreateGraphicsPipelines(m_device, candidateCache, 1, &graphicsPipeline, m_allocatorCb, &pipeline);
+				if (VK_SUCCESS != result)
+				{
+					reportResourceFailure("vkCreateGraphicsPipelines", result);
+					vkDestroy(pipeline);
+				}
+			}
 
+			if (VK_SUCCESS == result && VK_NULL_HANDLE != cache)
+			{
+				size_t dataSize = 0;
+				VkResult cacheResult = vkGetPipelineCacheData(m_device, cache, &dataSize, NULL);
+				if (VK_SUCCESS == cacheResult && 0 < dataSize)
+				{
+					if (length < dataSize)
+					{
+						cachedData = bx::realloc(g_allocator, cachedData, dataSize);
+					}
+
+					cacheResult = vkGetPipelineCacheData(m_device, cache, &dataSize, cachedData);
+					if (VK_SUCCESS == cacheResult)
+					{
+						g_callback->cacheWrite(hash, cachedData, (uint32_t)dataSize);
+					}
+				}
+
+				if (VK_SUCCESS != cacheResult)
+				{
+						reportResourceFailure("vkGetPipelineCacheData", cacheResult, "resource", "skip-cache-write");
+				}
+				if (VK_ERROR_DEVICE_LOST != cacheResult && VK_NULL_HANDLE != m_pipelineCache)
+				{
+					cacheResult = vkMergePipelineCaches(m_device, m_pipelineCache, 1, &cache);
+					if (VK_SUCCESS != cacheResult)
+					{
+						reportResourceFailure("vkMergePipelineCaches", cacheResult, "resource", "skip-cache-merge");
+					}
+				}
+				if (VK_ERROR_DEVICE_LOST == cacheResult)
+				{
+					vkDestroy(pipeline);
+				}
+			}
+
+			vkDestroy(cache);
 			if (NULL != cachedData)
 			{
 				bx::free(g_allocator, cachedData);
 			}
 
+			if (VK_NULL_HANDLE != pipeline)
+			{
+				m_pipelineStateCache.add(hash, pipeline);
+			}
 			return pipeline;
 		}
 
-		VkResult reportDescriptorFailure(const char* _call, VkResult _result)
+		struct ResourceFault
 		{
-			if (VK_ERROR_DEVICE_LOST == _result)
+			const char* call = NULL;
+			const char* origin = NULL;
+			VkResult result = VK_SUCCESS;
+			VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+			uint64_t submission = 0;
+			uint32_t id = 0;
+			bool pending = false;
+		};
+
+		VkResult reportResourceFailure(const char* _call, VkResult _result, const char* _origin = "resource"
+			, const char* _action = "reject-resource", VkDescriptorSetLayout _layout = VK_NULL_HANDLE)
+		{
+			const bool lost = VK_ERROR_DEVICE_LOST == _result;
+			if (lost && VK_ERROR_DEVICE_LOST == m_cmd.m_result)
+			{
+				return _result;
+			}
+
+			uint32_t id;
+			if (lost)
+			{
+				id = ++s_vkFaultSerial;
+			}
+			else
+			{
+				const uint64_t submission = m_cmd.m_submitted;
+				ResourceFault* entry = NULL;
+				for (ResourceFault& fault : m_resourceFaults)
+				{
+					const uint64_t elapsed = submission - fault.submission;
+					const uint64_t cooldown = VK_NULL_HANDLE == fault.layout ? 120 : 1;
+					if (0 != fault.id && fault.result == _result && fault.layout == _layout
+					&&  0 == bx::strCmp(fault.call, _call) && 0 == bx::strCmp(fault.origin, _origin) )
+					{
+						if (fault.pending || elapsed < cooldown)
+						{
+							return _result;
+						}
+						entry = &fault;
+						break;
+					}
+					if (NULL == entry && (0 == fault.id || (!fault.pending && elapsed >= cooldown) ) )
+					{
+						entry = &fault;
+					}
+				}
+				if (NULL == entry)
+				{
+					return _result;
+				}
+				id = ++s_vkFaultSerial;
+				const bool pending = VK_NULL_HANDLE != _layout;
+				*entry = { _call, _origin, _result, _layout, submission, id, pending };
+				m_pendingDescriptorFaults += pending;
+			}
+
+			bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=%s origin=%s error=%d reason=%s action=%s\n"
+				, id, _call, _origin, _result, getName(_result), lost ? "retire-device" : _action);
+			if (lost)
 			{
 				m_cmd.fail(_call, _result);
-			}
-			else if (m_descriptorError != _result || m_descriptorErrorCall != _call)
-			{
-				BX_TRACE("Vulkan %s failed: %d: %s.", _call, _result, getName(_result) );
-				m_descriptorError = _result;
-				m_descriptorErrorCall = _call;
 			}
 			return _result;
 		}
 
-		VkResult createDescriptorPool(VkDescriptorPool& _pool)
+		void reportDescriptorRecovery(VkDescriptorSetLayout _layout)
+		{
+			for (ResourceFault& fault : m_resourceFaults)
+			{
+				if (fault.pending && fault.layout == _layout)
+				{
+					bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=%s origin=%s action=recovered\n"
+						, fault.id, fault.call, fault.origin);
+					fault.pending = false;
+					--m_pendingDescriptorFaults;
+				}
+			}
+		}
+
+		VkResult createDescriptorPool(VkDescriptorPool& _pool, VkDescriptorSetLayout _layout)
 		{
 			const VkDescriptorPoolSize dps[] =
 			{
@@ -4388,7 +4586,7 @@ VK_IMPORT_DEVICE
 			dpci.pPoolSizes    = dps;
 
 			const VkResult result = vkCreateDescriptorPool(m_device, &dpci, m_allocatorCb, &_pool);
-			return VK_SUCCESS == result ? result : reportDescriptorFailure("vkCreateDescriptorPool", result);
+			return VK_SUCCESS == result ? result : reportResourceFailure("vkCreateDescriptorPool", result, "descriptor", "skip-command", _layout);
 		}
 
 		void prepareDescriptorPools()
@@ -4399,10 +4597,7 @@ VK_IMPORT_DEVICE
 			}
 			m_descriptorSubmission = m_cmd.m_submitted;
 			m_descriptorPoolIdx = 0;
-			m_descriptorError = VK_SUCCESS;
-			m_descriptorErrorCall = NULL;
-			m_lastDescriptorSet = VK_NULL_HANDLE;
-			m_descriptorSetMap.clear();
+			invalidateBindingDescriptors();
 
 			// The command queue has waited for this slot before beginning the current recording.
 			const uint32_t slot = m_cmd.m_currentFrameInFlight;
@@ -4415,7 +4610,7 @@ VK_IMPORT_DEVICE
 					++ii;
 					continue;
 				}
-				reportDescriptorFailure("vkResetDescriptorPool", result);
+				reportResourceFailure("vkResetDescriptorPool", result, "descriptor", "discard-pool");
 				if (VK_ERROR_DEVICE_LOST == result)
 				{
 					return;
@@ -4446,7 +4641,7 @@ VK_IMPORT_DEVICE
 				if (poolIdx == m_numDescriptorPools[slot])
 				{
 					VkDescriptorPool pool = VK_NULL_HANDLE;
-					const VkResult result = createDescriptorPool(pool);
+					const VkResult result = createDescriptorPool(pool, _layout);
 					if (VK_SUCCESS != result)
 					{
 						return result;
@@ -4460,6 +4655,10 @@ VK_IMPORT_DEVICE
 				const VkResult result = vkAllocateDescriptorSets(m_device, &dsai, &_set);
 				if (VK_SUCCESS == result)
 				{
+					if (0 != m_pendingDescriptorFaults)
+					{
+						reportDescriptorRecovery(_layout);
+					}
 					return result;
 				}
 
@@ -4467,7 +4666,7 @@ VK_IMPORT_DEVICE
 				||  poolIdx + 1 >= kMaxDescriptorPoolChunks
 				|| (VK_ERROR_OUT_OF_POOL_MEMORY != result && VK_ERROR_FRAGMENTED_POOL != result) )
 				{
-					return reportDescriptorFailure("vkAllocateDescriptorSets", result);
+					return reportResourceFailure("vkAllocateDescriptorSets", result, "descriptor", "skip-command", _layout);
 				}
 				++poolIdx;
 			}
@@ -4815,7 +5014,8 @@ VK_IMPORT_DEVICE
 
 		bool isVisible(Frame* _render, OcclusionQueryHandle _handle, bool _visible)
 		{
-			return _visible == (0 != _render->m_occlusion[_handle.idx]);
+			const int32_t samples = _render->m_occlusion[_handle.idx];
+			return samples < 0 || _visible == (0 != samples);
 		}
 
 		void commit(UniformBuffer& _uniformBuffer)
@@ -5284,8 +5484,8 @@ VK_IMPORT_DEVICE
 		uint16_t m_numDescriptorPools[BGFX_CONFIG_MAX_FRAME_LATENCY] = {};
 		uint16_t m_descriptorPoolIdx = 0;
 		uint64_t m_descriptorSubmission = UINT64_MAX;
-		VkResult m_descriptorError = VK_SUCCESS;
-		const char* m_descriptorErrorCall = NULL;
+		ResourceFault m_resourceFaults[32];
+		uint32_t m_pendingDescriptorFaults = 0;
 		VkDescriptorSet m_lastDescriptorSet = VK_NULL_HANDLE;
 		uint32_t m_lastDescriptorHash = 0;
 		bool m_dbgTextDescriptorsReady = false;
@@ -5306,6 +5506,10 @@ VK_IMPORT_DEVICE
 		ShaderVK       m_shaders[BGFX_CONFIG_MAX_SHADERS];
 		ProgramVK      m_program[BGFX_CONFIG_MAX_PROGRAMS];
 		TextureVK      m_textures[BGFX_CONFIG_MAX_TEXTURES];
+		bool m_rejectedIndexBindings[BGFX_CONFIG_MAX_INDEX_BUFFERS] = {};
+		bool m_rejectedVertexBindings[BGFX_CONFIG_MAX_VERTEX_BUFFERS] = {};
+		bool m_rejectedTextureBindings[BGFX_CONFIG_MAX_TEXTURES] = {};
+		int32_t m_numRejectedBindings = 0;
 		VertexLayout   m_vertexLayouts[BGFX_CONFIG_MAX_VERTEX_LAYOUTS];
 		FrameBufferVK  m_frameBuffers[BGFX_CONFIG_MAX_FRAME_BUFFERS];
 
@@ -5777,19 +5981,6 @@ VK_DESTROY
 		return s_renderVK->m_cmd.m_currentFrameInFlight;
 	}
 
-	static VkResult reportBufferFailure(const char* _operation, VkResult _result)
-	{
-		if (VK_ERROR_DEVICE_LOST == _result)
-		{
-			s_renderVK->m_cmd.fail(_operation, _result);
-		}
-		else
-		{
-			BX_TRACE("Vulkan buffer %s failed: %d: %s.", _operation, _result, getName(_result) );
-		}
-		return _result;
-	}
-
 	VkResult BufferVK::create(VkCommandBuffer _commandBuffer, uint32_t _size, void* _data, uint16_t _flags, bool _vertex)
 	{
 		const bool storage = _flags & BGFX_BUFFER_COMPUTE_READ_WRITE;
@@ -5816,7 +6007,7 @@ VK_DESTROY
 		VkResult result = vkCreateBuffer(device, &bci, allocatorCb, &pending.m_buffer);
 		if (VK_SUCCESS != result)
 		{
-			return reportBufferFailure("vkCreateBuffer", result);
+			return s_renderVK->reportResourceFailure("vkCreateBuffer", result, "buffer");
 		}
 
 		VkMemoryRequirements mr;
@@ -5825,7 +6016,7 @@ VK_DESTROY
 		if (VK_SUCCESS != result)
 		{
 			vkDestroy(pending.m_buffer);
-			return reportBufferFailure("vkAllocateMemory", result);
+			return s_renderVK->reportResourceFailure("vkAllocateMemory", result, "buffer");
 		}
 
 		result = vkBindBufferMemory(device, pending.m_buffer, pending.m_deviceMem.mem, pending.m_deviceMem.offset);
@@ -5833,7 +6024,7 @@ VK_DESTROY
 		{
 			vkDestroy(pending.m_buffer);
 			s_renderVK->m_memoryLru.recycle(pending.m_deviceMem);
-			return reportBufferFailure("vkBindBufferMemory", result);
+			return s_renderVK->reportResourceFailure("vkBindBufferMemory", result, "buffer");
 		}
 
 		pending.m_size = _size;
@@ -5885,7 +6076,7 @@ VK_DESTROY
 					m_initializedEnd = 0;
 				}
 			}
-			return reportBufferFailure("staging upload", result);
+			return s_renderVK->reportResourceFailure("staging upload", result, "buffer", "skip-upload");
 		}
 
 		VkBufferCopy region;
@@ -6194,12 +6385,19 @@ VK_DESTROY
 		smci.pCode    = (const uint32_t*)m_code->data;
 
 		BX_TRACE("%x", bx::hash<bx::HashMurmur3>(code, shaderSize) );
-		VK_CHECK(vkCreateShaderModule(
+		const VkResult result = vkCreateShaderModule(
 			  s_renderVK->m_device
 			, &smci
 			, s_renderVK->m_allocatorCb
 			, &m_module
-			) );
+			);
+		if (VK_SUCCESS != result)
+		{
+			m_module = VK_NULL_HANDLE;
+			destroy();
+			s_renderVK->reportResourceFailure("vkCreateShaderModule", result);
+			return;
+		}
 
 		bx::memSet(m_attrMask,  0, sizeof(m_attrMask) );
 		bx::memSet(m_attrRemap, 0, sizeof(m_attrRemap) );
@@ -6320,8 +6518,13 @@ VK_DESTROY
 
 	void ProgramVK::create(const ShaderVK* _vsh, const ShaderVK* _fsh)
 	{
-		BX_ASSERT(NULL != _vsh->m_code, "Vertex shader doesn't exist.");
+		if (VK_NULL_HANDLE == _vsh->m_module
+		|| (NULL != _fsh && VK_NULL_HANDLE == _fsh->m_module) )
+		{
+			return;
+		}
 		m_vsh = _vsh;
+		m_fsh = _fsh;
 		bx::memCopy(
 			  &m_predefined[0]
 			, _vsh->m_predefined
@@ -6331,8 +6534,6 @@ VK_DESTROY
 
 		if (NULL != _fsh)
 		{
-			BX_ASSERT(NULL != _fsh->m_code, "Fragment shader doesn't exist.");
-			m_fsh = _fsh;
 			bx::memCopy(
 				  &m_predefined[m_numPredefined]
 				, _fsh->m_predefined
@@ -6444,12 +6645,18 @@ VK_DESTROY
 				dslci.bindingCount = numBindings;
 				dslci.pBindings = bindings;
 
-				VK_CHECK(vkCreateDescriptorSetLayout(
+				const VkResult result = vkCreateDescriptorSetLayout(
 					  s_renderVK->m_device
 					, &dslci
 					, s_renderVK->m_allocatorCb
 					, &m_descriptorSetLayout
-					) );
+					);
+				if (VK_SUCCESS != result)
+				{
+					m_descriptorSetLayout = VK_NULL_HANDLE;
+					s_renderVK->reportResourceFailure("vkCreateDescriptorSetLayout", result);
+					return;
+				}
 
 				s_renderVK->m_descriptorSetLayoutCache.add(descriptorSetLayoutHash, m_descriptorSetLayout);
 			}
@@ -6468,12 +6675,18 @@ VK_DESTROY
 			plci.setLayoutCount = (m_descriptorSetLayout == VK_NULL_HANDLE ? 0 : 1);
 			plci.pSetLayouts = &m_descriptorSetLayout;
 
-			VK_CHECK(vkCreatePipelineLayout(
+			const VkResult result = vkCreatePipelineLayout(
 				  s_renderVK->m_device
 				, &plci
 				, s_renderVK->m_allocatorCb
 				, &m_pipelineLayout
-				) );
+				);
+			if (VK_SUCCESS != result)
+			{
+				m_pipelineLayout = VK_NULL_HANDLE;
+				s_renderVK->reportResourceFailure("vkCreatePipelineLayout", result);
+				return;
+			}
 
 			s_renderVK->m_pipelineLayoutCache.add(descriptorSetLayoutHash, m_pipelineLayout);
 		}
@@ -6481,102 +6694,85 @@ VK_DESTROY
 
 	void ProgramVK::destroy()
 	{
+		m_descriptorSetLayout = VK_NULL_HANDLE;
 		m_pipelineLayout = VK_NULL_HANDLE;
 		m_numPredefined = 0;
 		m_vsh = NULL;
 		m_fsh = NULL;
 	}
 
+	static VkResult getQueryResults(VkQueryPool _pool, uint32_t _first, uint32_t _count,
+		size_t _size, void* _data, VkDeviceSize _stride, const char* _type, uint32_t _frame, uint32_t& _fault)
+	{
+		const VkResult result = vkGetQueryPoolResults(s_renderVK->m_device,
+			_pool, _first, _count, _size, _data, _stride, VK_QUERY_RESULT_64_BIT);
+		if (VK_SUCCESS == result)
+		{
+			if (0 != _fault)
+			{
+				bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=vkGetQueryPoolResults origin=query type=%s frame=%u slot=%u action=recovered\n"
+					, _fault, _type, _frame, _first);
+				_fault = 0;
+			}
+		}
+		else if (VK_NOT_READY != result && (0 == _fault || VK_ERROR_DEVICE_LOST == result) )
+		{
+			if (0 == _fault)
+			{
+				_fault = ++s_vkFaultSerial;
+			}
+			bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=vkGetQueryPoolResults origin=query error=%d reason=%s type=%s frame=%u slot=%u action=%s\n"
+				, _fault, result, getName(result), _type, _frame, _first
+				, VK_ERROR_DEVICE_LOST == result ? "retire-device" : "drop-sample");
+		}
+		if (VK_ERROR_DEVICE_LOST == result)
+		{
+			s_renderVK->m_cmd.fail("vkGetQueryPoolResults", result);
+		}
+		return result;
+	}
+
 	VkResult TimerQueryVK::init()
 	{
 		BGFX_PROFILER_SCOPE("TimerQueryVK::init", kColorFrame);
-		VkResult result = VK_SUCCESS;
-
-		const VkDevice device = s_renderVK->m_device;
-		const VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-
 		const uint32_t count = m_control.m_size * 2;
-
-		VkQueryPoolCreateInfo qpci;
+		VkQueryPoolCreateInfo qpci{};
 		qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-		qpci.pNext = NULL;
-		qpci.flags = 0;
 		qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
 		qpci.queryCount = count;
-		qpci.pipelineStatistics = 0;
 
-		result = vkCreateQueryPool(device, &qpci, s_renderVK->m_allocatorCb, &m_queryPool);
-
+		const VkResult result = vkCreateQueryPool(s_renderVK->m_device, &qpci, s_renderVK->m_allocatorCb, &m_queryPool);
 		if (VK_SUCCESS != result)
 		{
 			BX_TRACE("Create timer query error: vkCreateQueryPool failed %d: %s.", result, getName(result) );
 			return result;
 		}
 
-		vkCmdResetQueryPool(commandBuffer, m_queryPool, 0, count);
-
-		const uint32_t size = count * sizeof(uint64_t);
-		result = s_renderVK->createReadbackBuffer(size, &m_readback, &m_readbackMemory);
-
-		if (VK_SUCCESS != result)
-		{
-			return result;
-		}
-
-		result = vkMapMemory(device, m_readbackMemory.mem, m_readbackMemory.offset, VK_WHOLE_SIZE, 0, (void**)&m_queryResult);
-
-		if (VK_SUCCESS != result)
-		{
-			BX_TRACE("Create timer query error: vkMapMemory failed %d: %s.", result, getName(result) );
-			return result;
-		}
-
+		vkCmdResetQueryPool(s_renderVK->m_commandBuffer, m_queryPool, 0, count);
 		m_frequency = uint64_t(1000000000.0 / double(s_renderVK->m_deviceProperties.limits.timestampPeriod) );
-
-		for (uint32_t ii = 0; ii < BX_COUNTOF(m_result); ++ii)
-		{
-			m_result[ii].reset();
-		}
-
 		m_control.reset();
-
-		return result;
+		return VK_SUCCESS;
 	}
 
 	void TimerQueryVK::shutdown()
 	{
 		vkDestroy(m_queryPool);
-		vkDestroy(m_readback);
-		vkUnmapMemory(s_renderVK->m_device, m_readbackMemory.mem);
-		s_renderVK->recycleMemory(m_readbackMemory);
 	}
 
 	uint32_t TimerQueryVK::begin(uint32_t _resultIdx, uint32_t _frameNum)
 	{
 		BGFX_PROFILER_SCOPE("TimerQueryVK::begin", kColorFrame);
 
-		while (0 == m_control.reserve(1) )
+		if (0 == m_control.reserve(1) )
 		{
-			m_control.consume(1);
+			return UINT32_MAX;
 		}
 
-		Result& result = m_result[_resultIdx];
-		++result.m_pending;
-
+		++m_result[_resultIdx].m_pending;
 		const uint32_t idx = m_control.m_current;
-		Query& query = m_query[idx];
-		query.m_resultIdx = _resultIdx;
-		query.m_ready     = false;
-		query.m_frameNum  = _frameNum;
-
-		const VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-		const uint32_t offset = idx * 2 + 0;
-
-		vkCmdResetQueryPool(commandBuffer, m_queryPool, offset, 2);
-		vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool, offset + 0);
-
+		m_query[idx] = { _resultIdx, _frameNum, 0 };
+		vkCmdWriteTimestamp(s_renderVK->m_commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool, idx * 2);
 		m_control.commit(1);
-
 		return idx;
 	}
 
@@ -6584,221 +6780,144 @@ VK_DESTROY
 	{
 		BGFX_PROFILER_SCOPE("TimerQueryVK::end", kColorFrame);
 
-		Query& query = m_query[_idx];
-		query.m_ready = true;
-		query.m_completed = s_renderVK->m_cmd.m_submitted + s_renderVK->m_maxFrameLatency;
-
-		const VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-		const uint32_t offset = _idx * 2 + 0;
-
-		vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool, offset + 1);
-
-		vkCmdCopyQueryPoolResults(
-			  commandBuffer
-			, m_queryPool
-			, offset
-			, 2
-			, m_readback
-			, offset * sizeof(uint64_t)
-			, sizeof(uint64_t)
-			, VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT
-			);
-
-		setMemoryBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
-
-		while (update() )
-		{
-		}
+		m_query[_idx].m_submission = s_renderVK->m_cmd.m_submitted + 1;
+		vkCmdWriteTimestamp(s_renderVK->m_commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool, _idx * 2 + 1);
 	}
 
-	bool TimerQueryVK::update()
+	void TimerQueryVK::resolve(uint32_t _frame)
 	{
-		if (0 != m_control.getNumUsed() )
+		while (0 != m_control.getNumUsed() )
 		{
-			uint32_t idx = m_control.m_read;
-			Query& query = m_query[idx];
-
-			if (!query.m_ready)
+			const uint32_t offset = m_control.m_read * 2;
+			const Query& query = m_query[m_control.m_read];
+			if (0 == query.m_submission || query.m_submission > s_renderVK->m_cmd.m_completed)
 			{
-				return false;
+				return;
 			}
 
-			if (query.m_completed > s_renderVK->m_cmd.m_submitted)
-			{
-				return false;
-			}
-
-			m_control.consume(1);
-
+			uint64_t timestamps[2];
+			const VkResult read = getQueryResults(m_queryPool, offset, BX_COUNTOF(timestamps),
+				sizeof(timestamps), timestamps, sizeof(timestamps[0]), "timer", _frame, m_readFault);
 			Result& result = m_result[query.m_resultIdx];
+			result.m_frameNum = VK_SUCCESS == read ? query.m_frameNum : 0;
+			result.m_begin = VK_SUCCESS == read ? timestamps[0] : 0;
+			result.m_end   = VK_SUCCESS == read ? timestamps[1] : 0;
+			if (VK_NOT_READY == read || VK_ERROR_DEVICE_LOST == read)
+			{
+				return;
+			}
+
+			vkCmdResetQueryPool(s_renderVK->m_commandBuffer, m_queryPool, offset, BX_COUNTOF(timestamps) );
+			m_control.consume(1);
 			--result.m_pending;
-			result.m_frameNum = query.m_frameNum;
-
-			uint32_t offset = idx * 2;
-			result.m_begin  = m_queryResult[offset+0];
-			result.m_end    = m_queryResult[offset+1];
-
-			return true;
 		}
-
-		return false;
 	}
 
 	VkResult OcclusionQueryVK::init()
 	{
 		BGFX_PROFILER_SCOPE("OcclusionQueryVK::init", kColorFrame);
-
-		VkResult result = VK_SUCCESS;
-
-		const VkDevice device = s_renderVK->m_device;
-		const VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-
-		const uint32_t count = BX_COUNTOF(m_handle);
-
-		VkQueryPoolCreateInfo qpci;
+		const uint32_t count = BX_COUNTOF(m_query);
+		VkQueryPoolCreateInfo qpci{};
 		qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-		qpci.pNext = NULL;
-		qpci.flags = 0;
 		qpci.queryType = VK_QUERY_TYPE_OCCLUSION;
 		qpci.queryCount = count;
-		qpci.pipelineStatistics = 0;
 
-		result = vkCreateQueryPool(device, &qpci, s_renderVK->m_allocatorCb, &m_queryPool);
-
+		const VkResult result = vkCreateQueryPool(s_renderVK->m_device, &qpci, s_renderVK->m_allocatorCb, &m_queryPool);
 		if (VK_SUCCESS != result)
 		{
 			BX_TRACE("Create occlusion query error: vkCreateQueryPool failed %d: %s.", result, getName(result) );
 			return result;
 		}
 
-		vkCmdResetQueryPool(commandBuffer, m_queryPool, 0, count);
-
-		const uint32_t size = count * sizeof(uint32_t);
-		result = s_renderVK->createReadbackBuffer(size, &m_readback, &m_readbackMemory);
-
-		if (VK_SUCCESS != result)
-		{
-			return result;
-		}
-
-		result = vkMapMemory(device, m_readbackMemory.mem, m_readbackMemory.offset, VK_WHOLE_SIZE, 0, (void**)&m_queryResult);
-
-		if (VK_SUCCESS != result)
-		{
-			BX_TRACE("Create occlusion query error: vkMapMemory failed %d: %s.", result, getName(result) );
-			return result;
-		}
-
+		vkCmdResetQueryPool(s_renderVK->m_commandBuffer, m_queryPool, 0, count);
 		m_control.reset();
-
-		return result;
+		return VK_SUCCESS;
 	}
 
 	void OcclusionQueryVK::shutdown()
 	{
 		vkDestroy(m_queryPool);
-		vkDestroy(m_readback);
-		vkUnmapMemory(s_renderVK->m_device, m_readbackMemory.mem);
-		s_renderVK->recycleMemory(m_readbackMemory);
 	}
 
-	void OcclusionQueryVK::begin(OcclusionQueryHandle _handle)
+	bool OcclusionQueryVK::begin(Frame* _render, OcclusionQueryHandle _handle)
 	{
 		BGFX_PROFILER_SCOPE("OcclusionQueryVK::begin", kColorFrame);
 
-		m_control.reserve(1);
+		if (0 == m_control.reserve(1) )
+		{
+			// A previous result for this handle must not mask a skipped sample.
+			++m_generation[_handle.idx];
+			_render->m_occlusion[_handle.idx] = INT32_MIN;
+			return false;
+		}
 
-		const VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-
-		m_handle[m_control.m_current] = _handle;
-		vkCmdBeginQuery(commandBuffer, m_queryPool, _handle.idx, 0);
+		const uint32_t slot = m_control.m_current;
+		m_query[slot] = { _handle, m_generation[_handle.idx], 0 };
+		vkCmdBeginQuery(s_renderVK->m_commandBuffer, m_queryPool, slot, 0);
+		return true;
 	}
 
 	void OcclusionQueryVK::end()
 	{
 		BGFX_PROFILER_SCOPE("OcclusionQueryVK::end", kColorFrame);
 
-		const VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-
-		const OcclusionQueryHandle handle = m_handle[m_control.m_current];
-		vkCmdEndQuery(commandBuffer, m_queryPool, handle.idx);
-
+		const uint32_t slot = m_control.m_current;
+		vkCmdEndQuery(s_renderVK->m_commandBuffer, m_queryPool, slot);
+		m_query[slot].m_submission = s_renderVK->m_cmd.m_submitted + 1;
 		m_control.commit(1);
-	}
-
-	void OcclusionQueryVK::flush(Frame* _render)
-	{
-		BGFX_PROFILER_SCOPE("OcclusionQueryVK::flush", kColorFrame);
-
-		if (0 < m_control.getNumUsed() )
-		{
-			VkCommandBuffer commandBuffer = s_renderVK->m_commandBuffer;
-
-			const uint32_t size = m_control.m_size;
-
-			// need to copy each result individually because VK_QUERY_RESULT_WAIT_BIT causes
-			// vkWaitForFences to hang indefinitely if we copy all results (including unavailable ones)
-			for (uint32_t ii = 0, num = m_control.getNumUsed(); ii < num; ++ii)
-			{
-				const OcclusionQueryHandle& handle = m_handle[(m_control.m_read + ii) % size];
-				if (isValid(handle) )
-				{
-					vkCmdCopyQueryPoolResults(
-						  commandBuffer
-						, m_queryPool
-						, handle.idx
-						, 1
-						, m_readback
-						, handle.idx * sizeof(uint32_t)
-						, sizeof(uint32_t)
-						, VK_QUERY_RESULT_WAIT_BIT
-						);
-				}
-			}
-
-			setMemoryBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
-			if (!s_renderVK->kick(true) )
-			{
-				return;
-			}
-
-			commandBuffer = s_renderVK->m_commandBuffer;
-
-			// resetting in the new command buffer prevents a false positive validation layer error
-			const uint32_t count = BX_COUNTOF(m_handle);
-			vkCmdResetQueryPool(commandBuffer, m_queryPool, 0, count);
-
-			resolve(_render);
-		}
 	}
 
 	void OcclusionQueryVK::resolve(Frame* _render)
 	{
+		BGFX_PROFILER_SCOPE("OcclusionQueryVK::resolve", kColorFrame);
+
+		if (m_hasInvalidations)
+		{
+			for (uint32_t handle = 0; handle < BX_COUNTOF(m_needsInvalidation); ++handle)
+			{
+				if (m_needsInvalidation[handle])
+				{
+					m_needsInvalidation[handle] = false;
+					_render->m_occlusion[handle] = INT32_MIN;
+				}
+			}
+			m_hasInvalidations = false;
+		}
+
 		while (0 != m_control.getNumUsed() )
 		{
-			OcclusionQueryHandle handle = m_handle[m_control.m_read];
-			if (isValid(handle) )
+			const uint32_t slot = m_control.m_read;
+			const Query& query = m_query[slot];
+			if (query.m_submission > s_renderVK->m_cmd.m_completed)
 			{
-				_render->m_occlusion[handle.idx] = m_queryResult[handle.idx];
+				return;
 			}
+
+			const uint16_t handle = query.m_handle.idx;
+			if (query.m_generation == m_generation[handle])
+			{
+				uint64_t samples;
+				const VkResult read = getQueryResults(m_queryPool, slot, 1,
+					sizeof(samples), &samples, sizeof(samples), "occlusion", _render->m_frameNum, m_readFault);
+				_render->m_occlusion[handle] = VK_SUCCESS == read
+					? int32_t(bx::min<uint64_t>(samples, INT32_MAX) )
+					: INT32_MIN;
+				if (VK_NOT_READY == read || VK_ERROR_DEVICE_LOST == read)
+				{
+					return;
+				}
+			}
+			vkCmdResetQueryPool(s_renderVK->m_commandBuffer, m_queryPool, slot, 1);
 			m_control.consume(1);
 		}
 	}
 
 	void OcclusionQueryVK::invalidate(OcclusionQueryHandle _handle)
 	{
-		const uint32_t size = m_control.m_size;
-
-		for (uint32_t ii = 0, num = m_control.getNumUsed(); ii < num; ++ii)
-		{
-			OcclusionQueryHandle& handle = m_handle[(m_control.m_read + ii) % size];
-			if (handle.idx == _handle.idx)
-			{
-				handle.idx = bgfx::kInvalidHandle;
-			}
-		}
+		++m_generation[_handle.idx];
+		m_needsInvalidation[_handle.idx] = true;
+		m_hasInvalidations = true;
 	}
-
 	void ReadbackVK::create(VkImage _image, uint32_t _width, uint32_t _height, TextureFormat::Enum _format)
 	{
 		m_image  = _image;
@@ -7032,29 +7151,34 @@ VK_DESTROY
 		}
 		else
 		{
-			result = vkCreateImage(device, &ici, allocatorCb, &m_textureImage);
+			VkImage image = VK_NULL_HANDLE;
+			result = vkCreateImage(device, &ici, allocatorCb, &image);
 			if (VK_SUCCESS != result)
 			{
-				BX_TRACE("Create texture image error: vkCreateImage failed %d: %s.", result, getName(result) );
-				return result;
+				return s_renderVK->reportResourceFailure("vkCreateImage (texture)", result);
 			}
 
 			VkMemoryRequirements imageMemReq;
-			vkGetImageMemoryRequirements(device, m_textureImage, &imageMemReq);
+			vkGetImageMemoryRequirements(device, image, &imageMemReq);
 
-			result = s_renderVK->allocateMemory(&imageMemReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m_textureDeviceMem, false);
+			DeviceMemoryAllocationVK memory;
+			result = s_renderVK->allocateMemory(&imageMemReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory, false);
 			if (VK_SUCCESS != result)
 			{
-				BX_TRACE("Create texture image error: allocateMemory failed %d: %s.", result, getName(result) );
-				return result;
+				vkDestroy(image);
+				return s_renderVK->reportResourceFailure("vkAllocateMemory (texture)", result);
 			}
 
-			result = vkBindImageMemory(device, m_textureImage, m_textureDeviceMem.mem, m_textureDeviceMem.offset);
+			result = vkBindImageMemory(device, image, memory.mem, memory.offset);
 			if (VK_SUCCESS != result)
 			{
-				BX_TRACE("Create texture image error: vkBindImageMemory failed %d: %s.", result, getName(result) );
-				return result;
+				vkDestroy(image);
+				s_renderVK->m_memoryLru.recycle(memory);
+				return s_renderVK->reportResourceFailure("vkBindImageMemory (texture)", result);
 			}
+
+			m_textureImage = image;
+			m_textureDeviceMem = memory;
 		}
 
 		m_sampledLayout = m_flags & (BGFX_TEXTURE_COMPUTE_WRITE | BGFX_TEXTURE_INTERNAL_VIDEO_DECODE_DST)
@@ -7204,7 +7328,15 @@ VK_DESTROY
 				, swizzle ? " (swizzle BGRA8 -> RGBA8)" : ""
 				);
 
-			VK_CHECK(createImages(_commandBuffer, _external) );
+			const VkResult result = createImages(_commandBuffer, _external);
+			if (VK_SUCCESS != result)
+			{
+				if (renderTarget || isVideoDecodeDst)
+				{
+					VK_CHECK(result);
+				}
+				return NULL;
+			}
 
 			if (isVideoDecodeDst)
 			{
@@ -7444,6 +7576,8 @@ VK_DESTROY
 		if (external)
 		{
 			s_renderVK->m_cmd.removeExternal({ uint16_t(this - s_renderVK->m_textures) });
+			m_textureImage = VK_NULL_HANDLE;
+			m_flags &= ~BGFX_SAMPLER_INTERNAL_SHARED;
 		}
 		else
 		{
@@ -7468,6 +7602,11 @@ VK_DESTROY
 	void TextureVK::update(VkCommandBuffer _commandBuffer, uint8_t _side, uint8_t _mip, const Rect& _rect, uint16_t _z, uint16_t _depth, uint16_t _pitch, const Memory* _mem)
 	{
 		BGFX_PROFILER_SCOPE("TextureVK::update", kColorResource);
+
+		if (!isUsable() )
+		{
+			return;
+		}
 
 		if (0 != (m_flags & BGFX_TEXTURE_INTERNAL_VIDEO_DECODE_DST) )
 		{
@@ -7883,6 +8022,11 @@ VK_DESTROY
 
 	void TextureVK::clear(VkCommandBuffer _commandBuffer, uint8_t _mip, uint8_t _numMips, uint16_t _layer, uint16_t _numLayers)
 	{
+		if (!isUsable() )
+		{
+			return;
+		}
+
 		const VkImageLayout saved = m_currentImageLayout;
 		setState(_commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
@@ -8130,10 +8274,22 @@ VK_DESTROY
 
 	void SwapChainVK::destroy()
 	{
+		if (0 != m_presentFenceFault)
+		{
+			bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=SwapChainVK::destroy origin=present-fence window=%p action=close-window\n",
+				m_presentFenceFault, m_nwh);
+			m_presentFenceFault = 0;
+		}
 		if (VK_NULL_HANDLE != m_surface)
 		{
-			if (!s_renderVK->m_shuttingDown && !s_renderVK->isDeviceRemoved() )
+			auto& windows = s_renderVK->m_retiredWindows;
+			const bool live = !s_renderVK->m_shuttingDown && !s_renderVK->isDeviceRemoved();
+			const bool defer = live && s_renderVK->m_presentFenceSupported && !m_needPresent
+				&& windows.size() < BGFX_CONFIG_MAX_FRAME_BUFFERS;
+			if (live && !defer)
 			{
+				BX_TRACE("Vulkan window retirement compatibility wait window=%p presentFence=%d acquired=%d pending=%u.",
+					m_nwh, s_renderVK->m_presentFenceSupported, m_needPresent, uint32_t(windows.size()) );
 				const VkResult result = vkDeviceWaitIdle(s_renderVK->m_device);
 				if (VK_SUCCESS != result)
 				{
@@ -8149,21 +8305,21 @@ VK_DESTROY
 			}
 			releaseSwapChain();
 			releaseOldSwapChain();
-			if (!collectRetired(true) )
+			if (defer || !collectRetired(true) )
 			{
 				// The framebuffer slot may be reused before this surface becomes safe to release.
-				s_renderVK->m_retiredWindows.emplace_back();
-				RetiredWindow& window = s_renderVK->m_retiredWindows.back();
+				windows.emplace_back();
+				RetiredWindow& window = windows.back();
 				window.surface = m_surface;
+				window.nativeWindow = m_nwh;
+				window.releaseSubmission = 0;
 				window.generations.swap(m_retired);
 				m_surface = VK_NULL_HANDLE;
 				BX_TRACE("Vulkan window retirement deferred window=%p.", m_nwh);
 			}
 			releaseSurface();
 
-			// can't delay-delete the surface, since there can only be one swapchain per surface
-			// new framebuffer with the same window would get an error at swapchain creation
-			if (!s_renderVK->m_shuttingDown)
+			if (!defer && !s_renderVK->m_shuttingDown)
 			{
 				s_renderVK->kick(true);
 			}
@@ -8335,6 +8491,15 @@ VK_DESTROY
 	VkResult SwapChainVK::createSurface()
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::createSurface", kColorFrame);
+
+		for (const RetiredWindow& window : s_renderVK->m_retiredWindows)
+		{
+			if (window.nativeWindow == m_nwh)
+			{
+				m_needToRecreateSurface = true;
+				return VK_NOT_READY;
+			}
+		}
 
 		VkResult result = VK_ERROR_EXTENSION_NOT_PRESENT;
 
@@ -8838,18 +9003,26 @@ VK_DESTROY
 			collectGenerations(window.generations, VK_NULL_HANDLE, _shutdown);
 			if (window.generations.empty())
 			{
-				release(window.surface);
-				windows.erase(windows.begin() + ii);
+				if (VK_NULL_HANDLE != window.surface)
+				{
+					// Queue the surface after its swapchains. Keep the native window
+					// reserved until the command slot has destroyed those Vulkan objects.
+					release(window.surface);
+					window.releaseSubmission = s_renderVK->m_cmd.m_submitted + 1;
+				}
+				if (_shutdown || window.releaseSubmission <= s_renderVK->m_cmd.m_completed)
+				{
+					windows.erase(windows.begin() + ii);
+					continue;
+				}
 			}
 			else if (_shutdown)
 			{
 				// A broken driver can delay final shutdown. Never destroy a live parent.
 				bx::sleep(10);
+				continue;
 			}
-			else
-			{
-				++ii;
-			}
+			++ii;
 		}
 	}
 
@@ -8928,7 +9101,7 @@ VK_DESTROY
 		return true;
 	}
 
-	VkResult SwapChainVK::getPresentFence(VkFence& _fence)
+	VkResult SwapChainVK::getPresentFence(VkFence& _fence, const char*& _failedCall)
 	{
 		// Present fences for one chain/queue signal in submission order.
 		if (!m_presentFences.empty())
@@ -8943,13 +9116,26 @@ VK_DESTROY
 					m_presentFences.erase(m_presentFences.begin());
 					_fence = fence;
 				}
+				else
+				{
+					_failedCall = "vkResetFences";
+				}
 				return result;
 			}
-			if (VK_TIMEOUT != result) return result;
+			if (VK_TIMEOUT != result)
+			{
+				_failedCall = "vkWaitForFences";
+				return result;
+			}
 		}
 		VkFenceCreateInfo ci{};
 		ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-		return vkCreateFence(s_renderVK->m_device, &ci, s_renderVK->m_allocatorCb, &_fence);
+		const VkResult result = vkCreateFence(s_renderVK->m_device, &ci, s_renderVK->m_allocatorCb, &_fence);
+		if (VK_SUCCESS != result)
+		{
+			_failedCall = "vkCreateFence";
+		}
+		return result;
 	}
 
 	void SwapChainVK::releaseSwapChain()
@@ -9367,10 +9553,25 @@ VK_DESTROY
 			VkSwapchainPresentFenceInfoEXT fenceInfo{};
 			if (s_renderVK->m_presentFenceSupported)
 			{
-				const VkResult result = getPresentFence(presentFence);
+				const char* failedCall = NULL;
+				const VkResult result = getPresentFence(presentFence, failedCall);
 				if (VK_SUCCESS != result)
 				{
-					if (VK_ERROR_DEVICE_LOST == result) s_renderVK->m_cmd.fail("getPresentFence", result);
+					if (0 == m_presentFenceFault || VK_ERROR_DEVICE_LOST == result)
+					{
+						if (0 == m_presentFenceFault)
+						{
+							m_presentFenceFault = ++s_vkFaultSerial;
+						}
+						bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=%s origin=present-fence error=%d reason=%s window=%p image=%u action=%s\n"
+							, m_presentFenceFault, failedCall, result, getName(result), m_nwh, m_backBufferColorIdx
+							, VK_ERROR_DEVICE_LOST == result ? "retire-device" : "skip-present"
+							);
+					}
+					if (VK_ERROR_DEVICE_LOST == result)
+					{
+						s_renderVK->m_cmd.fail(failedCall, result);
+					}
 					m_needToRecreateSwapchain = true;
 					m_needPresent = false;
 					return;
@@ -9387,6 +9588,12 @@ VK_DESTROY
 				BGFX_PROFILER_SCOPE("vkQueuePresentHKR", kColorFrame);
 
 				result = vkQueuePresentKHR(m_queue, &pi);
+			}
+			if (0 != m_presentFenceFault && (VK_SUCCESS == result || VK_SUBOPTIMAL_KHR == result) )
+			{
+				bgfx::trace(__FILE__, uint16_t(__LINE__), "Vulkan fault #%u operation=vkQueuePresentKHR origin=present-fence window=%p image=%u action=recovered\n"
+					, m_presentFenceFault, m_nwh, m_backBufferColorIdx);
+				m_presentFenceFault = 0;
 			}
 			if (VK_NULL_HANDLE != presentFence)
 			{
@@ -9781,6 +9988,7 @@ VK_DESTROY
 		m_result              = VK_SUCCESS;
 
 		m_submitted = 0;
+		m_completed = 0;
 
 		VkCommandPoolCreateInfo cpci;
 		cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -9889,6 +10097,7 @@ VK_DESTROY
 				{
 					return fail("vkWaitForFences", result);
 				}
+				m_completed = bx::max(m_completed, commandList.m_submission);
 				commandList.m_pending = false;
 			}
 
@@ -10038,7 +10247,7 @@ VK_DESTROY
 			m_numSignalSemaphores = 0;
 			m_activeCommandBuffer = VK_NULL_HANDLE;
 			m_currentFrameInFlight = (m_currentFrameInFlight + 1) % s_renderVK->m_maxFrameLatency;
-			++m_submitted;
+			commandList.m_submission = ++m_submitted;
 
 			if (_wait)
 			{
@@ -10049,6 +10258,7 @@ VK_DESTROY
 				{
 					return fail("vkWaitForFences", result);
 				}
+				m_completed = commandList.m_submission;
 				commandList.m_pending = false;
 			}
 		}
@@ -10151,6 +10361,7 @@ VK_DESTROY
 		constexpr uint32_t kMaxItems = 128;
 		VkImageLayout srcLayouts[kMaxItems];
 		VkImageLayout dstLayouts[kMaxItems];
+		bool usable[kMaxItems];
 
 		uint32_t numItems = 0;
 
@@ -10163,8 +10374,9 @@ VK_DESTROY
 
 			const BlitItem& blit = bs0.advance();
 
-			TextureVK& src = m_textures[blit.m_src.idx];
-			TextureVK& dst = m_textures[blit.m_dst.idx];
+			const TextureVK& src = m_textures[blit.m_src.idx];
+			const TextureVK& dst = m_textures[blit.m_dst.idx];
+			usable[item] = src.isUsable() && dst.isUsable();
 
 			srcLayouts[item] = VK_NULL_HANDLE != src.m_singleMsaaImage
 				? src.m_currentSingleMsaaImageLayout
@@ -10178,6 +10390,10 @@ VK_DESTROY
 		for (uint32_t item = 0; item < numItems; ++item)
 		{
 			const BlitItem& blit = bs0.advance();
+			if (!usable[item])
+			{
+				continue;
+			}
 
 			TextureVK& src = m_textures[blit.m_src.idx];
 			TextureVK& dst = m_textures[blit.m_dst.idx];
@@ -10277,6 +10493,10 @@ VK_DESTROY
 		for (uint32_t item = 0; item < numItems; ++item)
 		{
 			const BlitItem& blit = _bs.advance();
+			if (!usable[item])
+			{
+				continue;
+			}
 
 			TextureVK& src = m_textures[blit.m_src.idx];
 			TextureVK& dst = m_textures[blit.m_dst.idx];
@@ -10327,6 +10547,12 @@ VK_DESTROY
 
 		if (m_timerQuerySupport)
 		{
+			m_gpuTimer.resolve(_render->m_frameNum);
+			if (isDeviceRemoved() )
+			{
+				BGFX_VK_PROFILER_END();
+				return;
+			}
 			frameQueryIdx = m_gpuTimer.begin(BGFX_CONFIG_MAX_VIEWS, _render->m_frameNum);
 		}
 
@@ -10448,12 +10674,12 @@ VK_DESTROY
 			  _render
 			, m_gpuTimer
 			, s_viewName
-			, m_timerQuerySupport
 			);
 
-		m_occlusionQuery.flush(_render);
+		m_occlusionQuery.resolve(_render);
 		if (isDeviceRemoved() )
 		{
+			BGFX_VK_PROFILER_END();
 			return;
 		}
 
@@ -10538,7 +10764,7 @@ VK_DESTROY
 					setViewType(view, " ");
 					BGFX_VK_PROFILER_BEGIN(view, kColorView);
 
-					profiler.begin(view);
+					profiler.begin(view, m_timerQuerySupport, true);
 
 					const FrameBufferVK& fb = isValid(m_fbh)
 						? m_frameBuffers[m_fbh.idx]
@@ -10718,7 +10944,7 @@ VK_DESTROY
 				if (isCompute)
 				{
 					const RenderCompute& compute = renderItem.compute;
-					if (!areStorageBuffersUsable(renderBind)
+					if (!areBindingsUsable(key.m_program, renderBind)
 					|| (isValid(compute.m_indirectBuffer) && !m_vertexBuffers[compute.m_indirectBuffer.idx].isUsable() ) )
 					{
 						rendererUpdateUniforms(this, _render->m_uniformBuffer[compute.m_uniformIdx], compute.m_uniformBegin, compute.m_uniformEnd);
@@ -10750,6 +10976,10 @@ VK_DESTROY
 					);
 
 					const VkPipeline pipeline = getPipeline(key.m_program);
+					if (VK_NULL_HANDLE == pipeline)
+					{
+						continue;
+					}
 
 					if (currentPipeline != pipeline)
 					{
@@ -10868,7 +11098,7 @@ VK_DESTROY
 					||  !isFrameBufferValid
 					||  0 == draw.m_streamMask
 					||  !areDrawBuffersUsable(draw)
-					||  !areStorageBuffersUsable(renderBind)
+					||  !areBindingsUsable(key.m_program, renderBind)
 					||  _render->m_frameCache.isZeroArea(viewScissorRect, draw.m_scissor) )
 					{
 						continue;
@@ -10973,6 +11203,10 @@ VK_DESTROY
 							, key.m_program
 							, numInstanceData
 							);
+						if (VK_NULL_HANDLE == pipeline)
+						{
+							continue;
+						}
 
 						bx::memCopy(pipelineState.layouts, layouts, numStreams*sizeof(layouts[0]) );
 						pipelineState.pipeline        = pipeline;
@@ -11168,10 +11402,7 @@ VK_DESTROY
 						}
 					}
 
-					if (hasOcclusionQuery)
-					{
-						m_occlusionQuery.begin(draw.m_occlusionQuery);
-					}
+					const bool queryStarted = hasOcclusionQuery && m_occlusionQuery.begin(_render, draw.m_occlusionQuery);
 
 					const uint8_t primIndex = uint8_t( (draw.m_stateFlags & BGFX_STATE_PT_MASK) >> BGFX_STATE_PT_SHIFT);
 					const PrimInfo& prim = s_primInfo[primIndex];
@@ -11292,7 +11523,7 @@ VK_DESTROY
 					statsNumInstances[primIndex]      += draw.m_numInstances;
 					statsNumIndices                   += numIndices;
 
-					if (hasOcclusionQuery)
+					if (queryStarted)
 					{
 						m_occlusionQuery.end();
 					}

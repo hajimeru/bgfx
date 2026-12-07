@@ -17,6 +17,7 @@
 #include <stdlib.h> // NULL
 
 #include "defines.h"
+#include "opengl_startup.h"
 
 ///
 #define BGFX_HANDLE(_name)                                                           \
@@ -31,6 +32,12 @@ namespace bx { struct AllocatorI; }
 namespace bgfx
 {
 	struct CallbackI;
+	using OpenGLStartupInfo = ::bgfx_opengl_startup_info_v1_t;
+
+	/// Read on the API thread after init returns, including an unsuccessful init.
+	/// Returns false before the first OpenGL attempt, after shutdown, or after
+	/// initializing another renderer without trying OpenGL.
+	bool getOpenGLStartupInfo(OpenGLStartupInfo& _info);
 
 	/// Fatal error enum.
 	///
@@ -2431,7 +2438,9 @@ namespace bgfx
 	void setDebug(uint32_t _debug);
 
 #define BGFX_HAS_OPENGL_FAULT_CALLBACK 1
+#define BGFX_HAS_RESOURCE_ADMISSION 1
 #define BGFX_HAS_EGL_WINDOW_CREATION_STATUS 1
+#define BGFX_HAS_WGL_WINDOW_CREATION_STATUS 1
 
 	/// Disposition of an OpenGL/EGL operation that failed on the render thread.
 	enum class OpenGLFaultAction : uint8_t
@@ -2559,6 +2568,9 @@ namespace bgfx
 		, uint16_t _flags = BGFX_BUFFER_NONE
 		);
 
+	/// Create an index buffer, copying data only after the request is admitted.
+	IndexBufferHandle tryCreateIndexBufferCopy(const void* _data, uint32_t _size, uint16_t _flags = BGFX_BUFFER_NONE);
+
 	/// Set static index buffer debug name.
 	///
 	/// @param[in] _handle Static index buffer handle.
@@ -2622,6 +2634,9 @@ namespace bgfx
 		, const VertexLayout& _layout
 		, uint16_t _flags = BGFX_BUFFER_NONE
 		);
+
+	/// Create a vertex buffer, copying data only after the request is admitted.
+	VertexBufferHandle tryCreateVertexBufferCopy(const void* _data, uint32_t _size, const VertexLayout& _layout, uint16_t _flags = BGFX_BUFFER_NONE);
 
 	/// Set static vertex buffer debug name.
 	///
@@ -3167,6 +3182,18 @@ namespace bgfx
 		, uint64_t _external = 0
 		);
 
+	/// Create an immutable 2D texture, copying data only after the request is admitted.
+	TextureHandle tryCreateTexture2DCopy(
+		  uint16_t _width
+		, uint16_t _height
+		, bool _hasMips
+		, uint16_t _numLayers
+		, TextureFormat::Enum _format
+		, uint64_t _flags
+		, const void* _data
+		, uint32_t _size
+		);
+
 	/// Create texture with size based on back-buffer ratio. Texture will maintain ratio
 	/// if back buffer resolution changes.
 	///
@@ -3287,6 +3314,21 @@ namespace bgfx
 		, uint16_t _pitch = UINT16_MAX
 		);
 
+	/// Schedule a 2D texture update, copying the source only when the update is admitted.
+	/// Returns false when the update cannot be queued. The caller retains ownership of the source.
+	bool tryUpdateTexture2DCopy(
+		  TextureHandle _handle
+		, uint16_t _layer
+		, uint8_t _mip
+		, uint16_t _x
+		, uint16_t _y
+		, uint16_t _width
+		, uint16_t _height
+		, const void* _data
+		, uint32_t _size
+		, uint16_t _pitch = UINT16_MAX
+		);
+
 	/// Update 3D texture.
 	///
 	/// @param[in] _handle Texture handle.
@@ -3388,7 +3430,7 @@ namespace bgfx
 	/// @param[in] _layer Texture layer.
 	/// @param[in] _mip Mip level.
 	///
-	/// @returns Frame number when the result will be available. See: `bgfx::frame`.
+	/// @returns Frame number when the result will be available, or UINT32_MAX when the request cannot be queued.
 	///
 	/// @attention Texture must be created with `BGFX_TEXTURE_READ_BACK` flag.
 	///            It's a texture for CPU readback, and can't be a GPU resource
@@ -3551,10 +3593,12 @@ namespace bgfx
 		);
 
 #define BGFX_HAS_WINDOW_FRAMEBUFFER_RESIZE 1
+#define BGFX_HAS_X11_EGL_WINDOW_FRAMEBUFFER_RESIZE 1
 
-	/// Queue resize of a Vulkan window framebuffer without replacing its handle.
+	/// Queue resize of a Vulkan or Linux X11/EGL window framebuffer without replacing its handle.
 	/// The native window must still match the window used when creating the handle.
-	/// Width and height are physical pixels. A zero extent suspends acquisition.
+	/// Width and height are physical pixels. Vulkan accepts a zero extent to suspend acquisition.
+	/// X11/EGL requires a nonzero extent and an existing native swap chain when the command executes.
 	/// Returns false when this renderer or framebuffer cannot accept the request.
 	/// The active swapchain dimensions are selected by the render thread.
 	bool resizeWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint16_t _width, uint16_t _height);
@@ -4103,6 +4147,10 @@ namespace bgfx
 		  FrameBufferHandle _handle
 		, const char* _filePath
 		);
+
+	/// Queue a screenshot or return false immediately if the request cannot be queued.
+	/// An immediate rejection does not schedule a screenshot callback.
+	bool tryRequestScreenShot(FrameBufferHandle _handle, const char* _filePath);
 
 	/// Render frame. Executes the actual GPU rendering work for one frame.
 	///

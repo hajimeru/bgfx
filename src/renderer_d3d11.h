@@ -203,14 +203,17 @@ namespace bgfx { namespace d3d11
 
 		void create(const ShaderD3D11* _vsh, const ShaderD3D11* _fsh)
 		{
-			BX_ASSERT(NULL != _vsh->m_ptr, "Vertex shader doesn't exist.");
+			destroy();
+			if (NULL == _vsh->m_ptr || (NULL != _fsh && NULL == _fsh->m_ptr) )
+			{
+				return;
+			}
 			m_vsh = _vsh;
 			bx::memCopy(&m_predefined[0], _vsh->m_predefined, _vsh->m_numPredefined*sizeof(PredefinedUniform) );
 			m_numPredefined = _vsh->m_numPredefined;
 
 			if (NULL != _fsh)
 			{
-				BX_ASSERT(NULL != _fsh->m_ptr, "Fragment shader doesn't exist.");
 				m_fsh = _fsh;
 				bx::memCopy(&m_predefined[m_numPredefined], _fsh->m_predefined, _fsh->m_numPredefined*sizeof(PredefinedUniform) );
 				m_numPredefined += _fsh->m_numPredefined;
@@ -280,6 +283,7 @@ namespace bgfx { namespace d3d11
 			, m_srv(NULL)
 			, m_uav(NULL)
 			, m_videoDecoder(NULL)
+			, m_flags(0)
 			, m_numMips(0)
 		{
 		}
@@ -289,7 +293,7 @@ namespace bgfx { namespace d3d11
 		void overrideInternal(uintptr_t _ptr, uint16_t _layerIndex);
 		void update(uint8_t _side, uint8_t _mip, const Rect& _rect, uint16_t _z, uint16_t _depth, uint16_t _pitch, const Memory* _mem);
 		void clear(uint8_t _mip, uint8_t _numMips, uint16_t _layer, uint16_t _numLayers);
-		void commit(uint8_t _stage, uint32_t _flags, const float _palette[][4], uint16_t _firstLayer = 0, uint16_t _numLayers = UINT16_MAX, uint8_t _firstMip = 0, uint8_t _numMips = UINT8_MAX);
+		bool commit(uint8_t _stage, uint32_t _flags, const float _palette[][4], uint16_t _firstLayer = 0, uint16_t _numLayers = UINT16_MAX, uint8_t _firstMip = 0, uint8_t _numMips = UINT8_MAX);
 		void resolve(uint8_t _resolve, uint32_t _layer, uint32_t _numLayers, uint32_t _mip) const;
 		TextureHandle getHandle() const;
 		DXGI_FORMAT getSrvFormat() const;
@@ -321,6 +325,9 @@ namespace bgfx { namespace d3d11
 		uint8_t  m_requestedFormat;
 		uint8_t  m_textureFormat;
 		uint8_t  m_numMips;
+		uint32_t m_creationFault = 0;
+		HRESULT  m_creationError = S_OK;
+		bool     m_reportedRejectedReadback = false;
 	};
 
 	struct FrameBufferD3D11
@@ -344,7 +351,7 @@ namespace bgfx { namespace d3d11
 		}
 
 		void create(uint8_t _num, const Attachment* _attachment);
-		void create(uint16_t _denseIdx, void* _nwh, uint32_t _width, uint32_t _height, TextureFormat::Enum _format, TextureFormat::Enum _depthFormat);
+		bool create(uint16_t _denseIdx, void* _nwh, uint32_t _width, uint32_t _height, TextureFormat::Enum _format, TextureFormat::Enum _depthFormat);
 		uint16_t destroy();
 		void preReset(bool _force = false);
 		void postReset();
@@ -369,6 +376,8 @@ namespace bgfx { namespace d3d11
 		uint8_t m_numUav;
 		bool m_needPresent;
 		bool m_needsQuadClear;
+		bool m_unavailable = false;
+		uint32_t m_presentFault = 0;
 	};
 
 	struct TimerQueryD3D11
@@ -414,8 +423,10 @@ namespace bgfx { namespace d3d11
 
 		Result m_result[BGFX_CONFIG_MAX_VIEWS+1];
 
-		Query m_query[BGFX_CONFIG_MAX_VIEWS*4];
+		Query m_query[BGFX_CONFIG_MAX_VIEWS*4] = {};
 		bx::RingBufferControl m_control;
+		bool m_available = false;
+		uint32_t m_readFault = 0;
 	};
 
 	struct OcclusionQueryD3D11
@@ -427,9 +438,9 @@ namespace bgfx { namespace d3d11
 
 		void postReset();
 		void preReset();
-		void begin(Frame* _render, OcclusionQueryHandle _handle);
+		bool begin(Frame* _render, OcclusionQueryHandle _handle);
 		void end();
-		void resolve(Frame* _render, bool _wait = false);
+		void resolve(Frame* _render);
 		void invalidate(OcclusionQueryHandle _handle);
 
 		struct Query
@@ -438,8 +449,10 @@ namespace bgfx { namespace d3d11
 			OcclusionQueryHandle m_handle;
 		};
 
-		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES];
+		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
 		bx::RingBufferControl m_control;
+		bool m_available = false;
+		uint32_t m_readFault = 0;
 	};
 
 } /*  namespace d3d11 */ } // namespace bgfx

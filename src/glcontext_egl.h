@@ -65,13 +65,14 @@ namespace bgfx { namespace gl
 		void makeCurrent(SwapChainGL* _swapChain = NULL);
 		int32_t makeCurrentStatus(SwapChainGL* _swapChain = NULL);
 
-		void import();
+		const char* import();
 #if BX_PLATFORM_LINUX
 		int32_t swapStatus(SwapChainGL* _swapChain = NULL, const char** _operation = NULL);
 		SwapChainGL* createSwapChainStatus(void* _nwh, int32_t _width, int32_t _height, int32_t& _result, const char*& _operation, bool& _restoreFailed);
 		int32_t destroySwapChainStatus(SwapChainGL* _swapChain);
-		void abandon();
+		void abandon(uint32_t _fault);
 		bool m_contextLost = false;
+		uint32_t m_contextLossFault = 0;
 		SwapChainGL* m_retiringSwapChain = NULL;
 		void* currentContext() const;
 		void* contextFor(const SwapChainGL* _swapChain) const;
@@ -84,11 +85,20 @@ namespace bgfx { namespace gl
 		}
 
 		void* m_eglDll;
+		void* m_glDll = NULL;
 		SwapChainGL* m_current;
-		EGLConfig  m_config;
+		EGLConfig  m_config = NULL;
 		EGLContext m_context;
 		EGLDisplay m_display;
 		EGLSurface m_surface;
+		EGLDisplay m_previousDisplay = EGL_NO_DISPLAY;
+		EGLSurface m_previousDraw = EGL_NO_SURFACE;
+		EGLSurface m_previousRead = EGL_NO_SURFACE;
+		EGLContext m_previousContext = EGL_NO_CONTEXT;
+		EGLenum m_previousApi = EGL_NONE;
+		bool m_ownsDisplay = false;
+		bool m_ownsContext = false;
+		bool m_boundApi = false;
 
 #if BX_PLATFORM_WINDOWS
 		HDC m_hdc;

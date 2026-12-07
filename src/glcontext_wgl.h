@@ -58,6 +58,14 @@ typedef void (APIENTRYP PFNGLSTENCILOPPROC) (GLenum fail, GLenum zfail, GLenum z
 
 	struct SwapChainGL;
 
+	struct WglWindowState
+	{
+		uint32_t m_bindFault = 0;
+		uint32_t m_presentFault = 0;
+		uint32_t m_intervalFault = 0;
+		int m_appliedInterval = -1;
+	};
+
 	struct GlContext
 	{
 		GlContext()
@@ -66,6 +74,7 @@ typedef void (APIENTRYP PFNGLSTENCILOPPROC) (GLenum fail, GLenum zfail, GLenum z
 			, m_context(NULL)
 			, m_hdc(NULL)
 			, m_dummyHwnd(NULL)
+			, m_currentValid(false)
 			, m_msaaContext(false)
 			, m_swapInterval(0)
 		{
@@ -77,11 +86,14 @@ typedef void (APIENTRYP PFNGLSTENCILOPPROC) (GLenum fail, GLenum zfail, GLenum z
 
 		uint64_t getCaps() const;
 		SwapChainGL* createSwapChain(void* _nwh, int32_t _width, int32_t _height);
+		SwapChainGL* createSwapChainStatus(void* _nwh, uint32_t& _fault);
 		void destroySwapChain(SwapChainGL*  _swapChain);
-		void swap(SwapChainGL* _swapChain = NULL);
-		void makeCurrent(SwapChainGL* _swapChain = NULL);
+		bool swap(SwapChainGL* _swapChain = NULL);
+		bool makeCurrent(SwapChainGL* _swapChain = NULL);
+		uint32_t bindFault(SwapChainGL* _swapChain = NULL) const;
 
-		void import();
+		bool initialize(const Resolution& _resolution);
+		bool import();
 
 		bool isValid() const
 		{
@@ -89,13 +101,20 @@ typedef void (APIENTRYP PFNGLSTENCILOPPROC) (GLenum fail, GLenum zfail, GLenum z
 		}
 
 		int32_t m_contextAttrs[9];
-		int m_pixelFormat;
+		int m_pixelFormat = 0;
 		PIXELFORMATDESCRIPTOR m_pfd;
 		SwapChainGL* m_current;
 		void* m_opengl32dll;
 		HGLRC m_context;
 		HDC  m_hdc;
 		HWND m_dummyHwnd;
+		HWND m_dcWindow = NULL;
+		HDC m_previousDc = NULL;
+		HGLRC m_previousContext = NULL;
+		bool m_bindingCaptured = false;
+		bool m_ownsContext = false;
+		WglWindowState m_mainWindow;
+		bool m_currentValid;
 		bool m_msaaContext;
 		int  m_swapInterval;
 	};

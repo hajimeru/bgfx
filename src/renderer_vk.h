@@ -210,7 +210,7 @@
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdWriteTimestamp);                        \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdBeginQuery);                            \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdEndQuery);                              \
-			VK_IMPORT_DEVICE_FUNC(false, vkCmdCopyQueryPoolResults);                  \
+			VK_IMPORT_DEVICE_FUNC(false, vkGetQueryPoolResults);                     \
 			VK_IMPORT_DEVICE_FUNC(false, vkMapMemory);                                \
 			VK_IMPORT_DEVICE_FUNC(false, vkUnmapMemory);                              \
 			VK_IMPORT_DEVICE_FUNC(false, vkFlushMappedMemoryRanges);                  \
@@ -340,7 +340,7 @@ VK_IMPORT_DEVICE
 	struct Vk##_name                                             \
 	{                                                            \
 		::Vk##_name vk;                                          \
-		Vk##_name() {}                                           \
+		Vk##_name() : vk(VK_NULL_HANDLE) {}                        \
 		Vk##_name(::Vk##_name _vk) : vk(_vk) {}                  \
 		operator ::Vk##_name() { return vk; }                    \
 		operator ::Vk##_name() const { return vk; }              \
@@ -620,18 +620,10 @@ VK_DESTROY_FUNC(DescriptorSet);
 		void shutdown();
 		uint32_t begin(uint32_t _resultIdx, uint32_t _frameNum);
 		void end(uint32_t _idx);
-		bool update();
+		void resolve(uint32_t _frame);
 
 		struct Result
 		{
-			void reset()
-			{
-				m_begin    = 0;
-				m_end      = 0;
-				m_pending  = 0;
-				m_frameNum = 0;
-			}
-
 			uint64_t m_begin;
 			uint64_t m_end;
 			uint32_t m_pending;
@@ -642,43 +634,45 @@ VK_DESTROY_FUNC(DescriptorSet);
 		{
 			uint32_t m_resultIdx;
 			uint32_t m_frameNum;
-			uint64_t m_completed;
-			bool     m_ready;
+			uint64_t m_submission;
 		};
 
-		uint64_t m_frequency;
+		uint64_t m_frequency = 0;
 
-		Result m_result[BGFX_CONFIG_MAX_VIEWS+1];
+		Result m_result[BGFX_CONFIG_MAX_VIEWS+1] = {};
 		Query m_query[BGFX_CONFIG_MAX_VIEWS*4];
 
-		VkBuffer m_readback;
-		DeviceMemoryAllocationVK m_readbackMemory;
-		VkQueryPool m_queryPool;
-		const uint64_t* m_queryResult;
+		VkQueryPool m_queryPool = VK_NULL_HANDLE;
+		uint32_t m_readFault = 0;
 		bx::RingBufferControl m_control;
 	};
 
 	struct OcclusionQueryVK
 	{
 		OcclusionQueryVK()
-			: m_control(BX_COUNTOF(m_handle) )
+			: m_control(BX_COUNTOF(m_query) )
 		{
 		}
 
 		VkResult init();
 		void shutdown();
-		void begin(OcclusionQueryHandle _handle);
+		bool begin(Frame* _render, OcclusionQueryHandle _handle);
 		void end();
-		void flush(Frame* _render);
 		void resolve(Frame* _render);
 		void invalidate(OcclusionQueryHandle _handle);
 
-		OcclusionQueryHandle m_handle[BGFX_CONFIG_MAX_OCCLUSION_QUERIES];
-
-		VkBuffer m_readback;
-		DeviceMemoryAllocationVK m_readbackMemory;
-		VkQueryPool m_queryPool;
-		const uint32_t* m_queryResult;
+		struct Query
+		{
+			OcclusionQueryHandle m_handle;
+			uint32_t m_generation;
+			uint64_t m_submission;
+		};
+		Query m_query[BGFX_CONFIG_MAX_OCCLUSION_QUERIES];
+		uint32_t m_generation[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
+		bool m_needsInvalidation[BGFX_CONFIG_MAX_OCCLUSION_QUERIES] = {};
+		bool m_hasInvalidations = false;
+		VkQueryPool m_queryPool = VK_NULL_HANDLE;
+		uint32_t m_readFault = 0;
 		bx::RingBufferControl m_control;
 	};
 
@@ -720,6 +714,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		// internal render target
 		VkResult create(VkCommandBuffer _commandBuffer, uint32_t _width, uint32_t _height, uint64_t _flags, VkFormat _format);
 
+		bool isUsable() const { return VK_NULL_HANDLE != m_textureImage; }
 		void destroy();
 
 		void update(VkCommandBuffer _commandBuffer, uint8_t _side, uint8_t _mip, const Rect& _rect, uint16_t _z, uint16_t _depth, uint16_t _pitch, const Memory* _mem);
@@ -811,7 +806,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		void releaseSwapChain();
 		void releaseOldSwapChain();
 		bool collectRetired(bool _wait);
-		VkResult getPresentFence(VkFence& _fence);
+		VkResult getPresentFence(VkFence& _fence, const char*& _failedCall);
 
 		struct RetiredPresentation
 		{
@@ -823,6 +818,8 @@ VK_DESTROY_FUNC(DescriptorSet);
 		struct RetiredWindow
 		{
 			VkSurfaceKHR surface;
+			void* nativeWindow;
+			uint64_t releaseSubmission;
 			stl::vector<RetiredPresentation> generations;
 		};
 		static bool collectGenerations(stl::vector<RetiredPresentation>& _generations, VkSwapchainKHR _kept, bool _wait);
@@ -830,6 +827,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		stl::vector<VkFence> m_presentFences;
 		stl::vector<RetiredPresentation> m_retired;
 		uint32_t m_compatibilityWaits = 0;
+		uint32_t m_presentFenceFault = 0;
 		void releaseAttachments();
 		void releaseFrameBuffer();
 
@@ -980,12 +978,15 @@ VK_DESTROY_FUNC(DescriptorSet);
 		VkResult m_result = VK_SUCCESS;
 
 		uint64_t m_submitted;
+		// All earlier work on this queue is complete after an existing command-list wait.
+		uint64_t m_completed;
 
 		struct CommandList
 		{
 			VkCommandPool m_commandPool = VK_NULL_HANDLE;
 			VkCommandBuffer m_commandBuffer = VK_NULL_HANDLE;
 			VkFence m_fence = VK_NULL_HANDLE;
+			uint64_t m_submission = 0;
 			bool m_pending = false;
 		};
 

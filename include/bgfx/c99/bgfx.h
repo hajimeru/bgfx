@@ -57,6 +57,13 @@
 #endif // defined(__cplusplus)
 
 #include "../defines.h"
+#include "../opengl_startup.h"
+
+/**
+ * Copy the latest OpenGL startup result on the API thread after init returns.
+ * This separate extension symbol does not change the API 154 interface table.
+ */
+BGFX_C_API bool bgfx_get_opengl_startup_info_v1(bgfx_opengl_startup_info_v1_t* _info);
 
 /**
  * Fatal error enum.
