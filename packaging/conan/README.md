@@ -3,7 +3,8 @@
 The fork packages BGFX API 154 as `bgfx/1.154.0-mxrpatches.1@internal/mxrender`.
 The [source lock](source-lock.json) records the BGFX fork revision on the
 `mxrender-pinned` branch and the pinned bimg, bx, and bgfx.cmake revisions.
-The staged BGFX tree is a Git archive of that fork commit. It includes the
+The staged BGFX tree is a Git archive of that fork commit, with packaging
+files and internal planning documents in docs/superpowers filtered out. It includes the
 GLSL 150 header, Vulkan `gl_PointSize`, EGL context ownership fixes, and
 the launcher-controlled RenderDoc settings. EGL
 window views retain CPU profiling. GPU queries continue on the main context,
@@ -94,7 +95,8 @@ the archived commits.
 
 An assembled Conan source ZIP already contains the recipe and `upstream/`
 trees. Run `conan create . --no-remote` with the matching profiles and
-user/channel from the extracted root.
+user/channel from the extracted root. The package smoke test compiles a
+Vulkan vertex shader that writes gl_PointSize and checks the resulting SPIR-V.
 
 Create the Debug package on Windows with the MSVC Debug runtime.
 

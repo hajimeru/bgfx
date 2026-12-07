@@ -23,6 +23,8 @@ def stage(output, local_repos, bgfx_repo):
         staged.mkdir()
         for filename in ("conanfile.py", "source-lock.json"):
             shutil.copyfile(RECIPE / filename, staged / filename)
+        (staged / "test_package").mkdir()
+        shutil.copyfile(RECIPE / "test_package/conanfile.py", staged / "test_package/conanfile.py")
 
         for name, entry in lock["dependencies"].items():
             commit = entry["commit"]
@@ -39,7 +41,7 @@ def stage(output, local_repos, bgfx_repo):
             destination = staged / "upstream" / entry["directoryName"]
             destination.mkdir(parents=True)
             with tempfile.TemporaryFile() as archive:
-                pathspec = (".", ":(exclude)packaging") if name == "bgfx" else ()
+                pathspec = (".", ":(exclude)packaging", ":(exclude)docs/superpowers") if name == "bgfx" else ()
                 git(repository, "archive", "--format=tar", commit, "--", *pathspec, stdout=archive)
                 archive.seek(0)
                 with tarfile.open(fileobj=archive, mode="r:") as source:

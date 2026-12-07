@@ -3,8 +3,8 @@
   "dependencies": {
     "bgfx": {
       "repository": "https://github.com/hajimeru/bgfx",
-      "commit": "da23ea80b6d944fc076d58b8139a23d7c2ec879d",
-      "directoryName": "bgfx-da23ea80b6d944fc076d58b8139a23d7c2ec879d"
+      "commit": "eb846c79bbd489f4cd4b4089f88121e644f877ce",
+      "directoryName": "bgfx-eb846c79bbd489f4cd4b4089f88121e644f877ce"
     },
     "bx": {
       "repository": "https://github.com/hajimeru/bx",
