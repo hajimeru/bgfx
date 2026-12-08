@@ -4148,6 +4148,11 @@ namespace bgfx { namespace gl
 						{
 							return;
 						}
+#elif BGFX_USE_WGL
+						m_glctx.swap(frameBuffer.m_swapChain
+							, frameBuffer.m_wglTracksClientExtent ? frameBuffer.m_width : 0
+							, frameBuffer.m_height
+							);
 #else
 						m_glctx.swap(frameBuffer.m_swapChain);
 #endif
@@ -4812,6 +4817,8 @@ namespace bgfx { namespace gl
 			}
 			fb.m_width = _width;
 			fb.m_height = _height;
+			fb.m_wglTracksClientExtent = 0 != _width && 0 != _height
+				&& wglClientExtentMatches((HWND)_nwh, _width, _height);
 			fb.m_numTh = 0;
 			fb.m_denseIdx = m_numWindows++;
 			m_windows[fb.m_denseIdx] = _handle;
@@ -4832,6 +4839,9 @@ namespace bgfx { namespace gl
 			{
 				framebuffer.m_width = _width;
 				framebuffer.m_height = _height;
+#if BGFX_USE_WGL
+				framebuffer.m_wglTracksClientExtent = true;
+#endif
 			}
 		}
 
@@ -10218,6 +10228,7 @@ namespace bgfx { namespace gl
 		m_wglFaultFrame = 0;
 		m_wglWindowGeneration = 0;
 		m_wglNativeWindow = 0;
+		m_wglTracksClientExtent = false;
 		m_width = 0;
 		m_height = 0;
 #endif

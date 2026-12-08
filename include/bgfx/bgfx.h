@@ -3600,6 +3600,7 @@ namespace bgfx
 	/// The native window must still match the window used when creating the handle.
 	/// Width and height are physical pixels. Vulkan accepts a zero extent to suspend acquisition.
 	/// X11/EGL and WGL require a nonzero extent and a native swap chain when the command executes.
+	/// WGL sizes track the native client area after a resize request. Stale window frames are skipped.
 	/// Returns false when this renderer or framebuffer cannot accept the request.
 	/// The active swapchain dimensions are selected by the render thread.
 	bool resizeWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint16_t _width, uint16_t _height);

@@ -569,7 +569,23 @@ namespace bgfx { namespace gl
 		bx::deleteObject(g_allocator, _swapChain);
 	}
 
-	bool GlContext::swap(SwapChainGL* _swapChain)
+	bool wglClientExtentMatches(HWND _window, uint32_t _width, uint32_t _height)
+	{
+		RECT client;
+		if (!GetClientRect(_window, &client)
+		||  client.right <= client.left
+		||  client.bottom <= client.top)
+		{
+			return false;
+		}
+
+		// A fractional device-pixel ratio can round the client extent by one pixel.
+		const int32_t widthDelta = int32_t(client.right - client.left) - int32_t(_width);
+		const int32_t heightDelta = int32_t(client.bottom - client.top) - int32_t(_height);
+		return widthDelta >= -1 && widthDelta <= 1 && heightDelta >= -1 && heightDelta <= 1;
+	}
+
+	bool GlContext::swap(SwapChainGL* _swapChain, uint32_t _width, uint32_t _height)
 	{
 		if (!makeCurrent(_swapChain) )
 		{
@@ -584,6 +600,11 @@ namespace bgfx { namespace gl
 
 		const HDC dc = NULL != _swapChain ? _swapChain->m_hdc : m_hdc;
 		WglWindowState& state = NULL != _swapChain ? _swapChain->m_state : m_mainWindow;
+		// Binding can stall while the UI thread changes the native client size.
+		if (NULL != _swapChain && 0 != _width && !wglClientExtentMatches(window, _width, _height) )
+		{
+			return false;
+		}
 		if (!SwapBuffers(dc) )
 		{
 			const DWORD error = GetLastError();

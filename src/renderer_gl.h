@@ -1639,6 +1639,7 @@ namespace bgfx { namespace gl
 		uint32_t m_wglFaultFrame = 0;
 		uint32_t m_wglWindowGeneration = 0;
 		uintptr_t m_wglNativeWindow = 0;
+		bool m_wglTracksClientExtent = false;
 #endif
 #if BGFX_USE_EGL && BX_PLATFORM_LINUX
 		bool     m_eglFrameFailed = false;

@@ -16,6 +16,7 @@ namespace
 	int triangleDraws;
 	bool failBind;
 	int injectedBinds;
+	int swapCallsA;
 	int presentA;
 	int presentB;
 	int createFailed;
@@ -96,6 +97,7 @@ namespace bgfx { namespace gl
 	BOOL probeSwapBuffers(HDC dc)
 	{
 		const HWND window = WindowFromDC(dc);
+		swapCallsA += window == windowA;
 		if (sampleResize && (window == windowA || window == windowB))
 		{
 			RECT client{};
@@ -125,7 +127,8 @@ int main(int argc, char** argv)
 {
 	const bool create = argc > 1 && std::strcmp(argv[1], "create") == 0;
 	const bool screenshot = argc > 1 && std::strcmp(argv[1], "screenshot") == 0;
-	const bool flipBefore = argc > 1 && std::strcmp(argv[1], "draw-before") == 0;
+	const bool stale = argc > 1 && std::strcmp(argv[1], "stale-swap") == 0;
+	const bool flipBefore = stale || (argc > 1 && std::strcmp(argv[1], "draw-before") == 0);
 	const bool invalidInput = argc > 1 && std::strcmp(argv[1], "api-input") == 0;
 	const bool resize = argc > 1 && std::strcmp(argv[1], "resize") == 0;
 	int heartbeat = 0;
@@ -139,7 +142,7 @@ int main(int argc, char** argv)
 	for (QWidget& widget : windows)
 	{
 		widget.setAttribute(Qt::WA_NativeWindow);
-		if (resize)
+		if (resize || stale)
 		{
 			widget.setWindowFlag(Qt::FramelessWindowHint);
 		}
@@ -169,10 +172,12 @@ int main(int argc, char** argv)
 	{
 		return 2;
 	}
-	if (resize)
+	if (resize || stale)
 	{
 		SetWindowPos(windowA, nullptr, 100, 100, 96, 96, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-		SetWindowPos(windowB, nullptr, 360, 100, 96, 96, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+		// The stale-swap case keeps B as a deliberate fixed-size framebuffer.
+		const int windowSizeB = stale ? 112 : 96;
+		SetWindowPos(windowB, nullptr, 360, 100, windowSizeB, windowSizeB, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 	}
 
 	bgfx::renderFrame();
@@ -230,7 +235,37 @@ int main(int argc, char** argv)
 		frame(true);
 	}
 	bool faultIsolated;
-	if (resize)
+	if (stale)
+	{
+		constexpr UINT positionFlags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+		const bool baseline = presentA > 0 && presentB > 0;
+		const int beforeA = swapCallsA;
+		const int beforeB = presentB;
+		const bool nativeResized = SetWindowPos(windowA, nullptr, 0, 0, 134, 118, positionFlags);
+		frame(false);
+		const bool skipped = swapCallsA == beforeA && presentB > beforeB;
+
+		const bool accepted = bgfx::resizeWindowFrameBuffer(handleA, windowA, 134, 118);
+		bgfx::setViewRect(0, 0, 0, 134, 118);
+		frame(true);
+		sampleResize = true;
+		frame(false);
+		sampleResize = false;
+		const bool latestFrame = swapCallsA == beforeA + int(!skipped) + 1 && sampledA == 1;
+		const bool stable = bgfx::getWindowFrameBufferGeneration(handleA, windowA) == firstGeneration
+			&& initialAttachA == 1 && attachB == 1 && !droppedA && !createFailed;
+
+		const bool nativeRounded = SetWindowPos(windowA, nullptr, 0, 0, 135, 119, positionFlags);
+		frame(true);
+		const int beforeRounded = presentA;
+		frame(false);
+		const bool roundedFrame = presentA == beforeRounded + 1;
+		std::printf("WGL stale_swap initial_swap=%d skipped=%d latest_frame=%d stable=%d rounded_frame=%d\n",
+			baseline, skipped, latestFrame, stable, roundedFrame);
+		faultIsolated = baseline && nativeResized && skipped && accepted && latestFrame && stable
+			&& nativeRounded && roundedFrame;
+	}
+	else if (resize)
 	{
 		constexpr UINT positionFlags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
 		unsigned rejected = 0;
@@ -388,5 +423,5 @@ int main(int argc, char** argv)
 		return 5;
 	}
 #endif
-	return injectedBinds == (resize || invalidInput ? 0 : 1) && faultIsolated && recovered ? 0 : 10;
+	return injectedBinds == (resize || stale || invalidInput ? 0 : 1) && faultIsolated && recovered ? 0 : 10;
 }

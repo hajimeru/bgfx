@@ -58,6 +58,8 @@ typedef void (APIENTRYP PFNGLSTENCILOPPROC) (GLenum fail, GLenum zfail, GLenum z
 
 	struct SwapChainGL;
 
+	bool wglClientExtentMatches(HWND _window, uint32_t _width, uint32_t _height);
+
 	struct WglWindowState
 	{
 		uint32_t m_bindFault = 0;
@@ -88,7 +90,7 @@ typedef void (APIENTRYP PFNGLSTENCILOPPROC) (GLenum fail, GLenum zfail, GLenum z
 		SwapChainGL* createSwapChain(void* _nwh, int32_t _width, int32_t _height);
 		SwapChainGL* createSwapChainStatus(void* _nwh, uint32_t& _fault);
 		void destroySwapChain(SwapChainGL*  _swapChain);
-		bool swap(SwapChainGL* _swapChain = NULL);
+		bool swap(SwapChainGL* _swapChain = NULL, uint32_t _width = 0, uint32_t _height = 0);
 		bool makeCurrent(SwapChainGL* _swapChain = NULL);
 		uint32_t bindFault(SwapChainGL* _swapChain = NULL) const;
 
