@@ -3594,11 +3594,12 @@ namespace bgfx
 
 #define BGFX_HAS_WINDOW_FRAMEBUFFER_RESIZE 1
 #define BGFX_HAS_X11_EGL_WINDOW_FRAMEBUFFER_RESIZE 1
+#define BGFX_HAS_WGL_WINDOW_FRAMEBUFFER_RESIZE 1
 
-	/// Queue resize of a Vulkan or Linux X11/EGL window framebuffer without replacing its handle.
+	/// Queue resize of a Vulkan, Linux X11/EGL, or Windows WGL window framebuffer without replacing its handle.
 	/// The native window must still match the window used when creating the handle.
 	/// Width and height are physical pixels. Vulkan accepts a zero extent to suspend acquisition.
-	/// X11/EGL requires a nonzero extent and an existing native swap chain when the command executes.
+	/// X11/EGL and WGL require a nonzero extent and a native swap chain when the command executes.
 	/// Returns false when this renderer or framebuffer cannot accept the request.
 	/// The active swapchain dimensions are selected by the render thread.
 	bool resizeWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint16_t _width, uint16_t _height);

@@ -21,6 +21,10 @@ namespace
 	int createFailed;
 	int attachA;
 	int attachB;
+	int initialAttachA;
+	bool sampleResize;
+	int sampledA;
+	int sampledB;
 	int shotFailed;
 	int droppedA;
 	uint32_t firstGeneration;
@@ -59,6 +63,10 @@ namespace
 		}
 		if (fault.nativeWindow == uintptr_t(windowA))
 		{
+			if (fault.action == bgfx::OpenGLFaultAction::AttachWindow && fault.windowGeneration == firstGeneration)
+			{
+				++initialAttachA;
+			}
 			if (fault.action == bgfx::OpenGLFaultAction::DropWindow && fault.windowGeneration == firstGeneration)
 			{
 				++droppedA;
@@ -87,10 +95,25 @@ namespace bgfx { namespace gl
 {
 	BOOL probeSwapBuffers(HDC dc)
 	{
+		const HWND window = WindowFromDC(dc);
+		if (sampleResize && (window == windowA || window == windowB))
+		{
+			RECT client{};
+			GetClientRect(window, &client);
+			uint8_t rgba[4]{};
+			glReadPixels(client.right - 4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+			if (window == windowA)
+			{
+				sampledA += rgba[0] == 0x30 && rgba[1] == 0xc0 && rgba[2] == 0x40;
+			}
+			else
+			{
+				sampledB += rgba[0] == 0xe0 && rgba[1] == 0x40 && rgba[2] == 0x10;
+			}
+		}
 		const BOOL success = ::SwapBuffers(dc);
 		if (success)
 		{
-			const HWND window = WindowFromDC(dc);
 			presentA += window == windowA;
 			presentB += window == windowB;
 		}
@@ -104,6 +127,7 @@ int main(int argc, char** argv)
 	const bool screenshot = argc > 1 && std::strcmp(argv[1], "screenshot") == 0;
 	const bool flipBefore = argc > 1 && std::strcmp(argv[1], "draw-before") == 0;
 	const bool invalidInput = argc > 1 && std::strcmp(argv[1], "api-input") == 0;
+	const bool resize = argc > 1 && std::strcmp(argv[1], "resize") == 0;
 	int heartbeat = 0;
 	HWND mainWindow;
 #if defined(MXR_PROBE_QT)
@@ -115,6 +139,10 @@ int main(int argc, char** argv)
 	for (QWidget& widget : windows)
 	{
 		widget.setAttribute(Qt::WA_NativeWindow);
+		if (resize)
+		{
+			widget.setWindowFlag(Qt::FramelessWindowHint);
+		}
 		widget.resize(96, 96);
 	}
 	mainWindow = reinterpret_cast<HWND>(windows[0].winId());
@@ -140,6 +168,11 @@ int main(int argc, char** argv)
 	if (!mainWindow || !windowA || !windowB)
 	{
 		return 2;
+	}
+	if (resize)
+	{
+		SetWindowPos(windowA, nullptr, 100, 100, 96, 96, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+		SetWindowPos(windowB, nullptr, 360, 100, 96, 96, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 	}
 
 	bgfx::renderFrame();
@@ -191,10 +224,68 @@ int main(int argc, char** argv)
 	};
 
 	failBind = create;
-	frame(true);
-	frame(true);
+	if (!resize)
+	{
+		frame(true);
+		frame(true);
+	}
 	bool faultIsolated;
-	if (invalidInput)
+	if (resize)
+	{
+		constexpr UINT positionFlags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+		unsigned rejected = 0;
+		auto requestSize = [&](uint16_t width, uint16_t height) {
+			RECT client{};
+			const bool correctSize = SetWindowPos(windowA, nullptr, 0, 0, width, height, positionFlags)
+				&& GetClientRect(windowA, &client) && client.right == width && client.bottom == height;
+			const bool accepted = bgfx::resizeWindowFrameBuffer(handleA, windowA, width, height);
+			rejected += !accepted;
+			bgfx::setViewRect(0, 0, 0, width, height);
+			return correctSize && accepted;
+		};
+		sampleResize = true;
+		// Queue one resize before the first attach and two before the next frame.
+		const bool pending = requestSize(134, 118);
+		frame(true);
+		const bool firstFrame = sampledA == 1 && sampledB == 1 && presentA == 1 && presentB == 1;
+		const bool intermediate = requestSize(152, 128);
+		const bool latest = requestSize(192, 144);
+		frame(true);
+		const bool nextFrame = sampledA == 2 && sampledB == 2 && presentA == 2 && presentB == 2;
+		sampleResize = false;
+
+		const auto offscreen = bgfx::createFrameBuffer(4, 4, bgfx::TextureFormat::RGBA8);
+		const bool invalidRejected =
+			!bgfx::resizeWindowFrameBuffer(BGFX_INVALID_HANDLE, windowA, 96, 96)
+			&& !bgfx::resizeWindowFrameBuffer(offscreen, windowA, 96, 96)
+			&& !bgfx::resizeWindowFrameBuffer(handleA, windowB, 96, 96)
+			&& !bgfx::resizeWindowFrameBuffer(handleA, windowA, 0, 96)
+			&& !bgfx::resizeWindowFrameBuffer(handleA, windowA, 96, 0);
+		bgfx::destroy(offscreen);
+		const bool stable = bgfx::getWindowFrameBufferGeneration(handleA, windowA) == firstGeneration
+			&& initialAttachA == 1 && attachB == 1 && !droppedA && !createFailed;
+
+		// Retire A with a resize queued, then attach a new generation to the same HWND.
+		const bool queuedBeforeRetire = bgfx::resizeWindowFrameBuffer(handleA, windowA, 200, 160);
+		bgfx::setViewFrameBuffer(0, BGFX_INVALID_HANDLE);
+		bgfx::setViewFrameBuffer(2, BGFX_INVALID_HANDLE);
+		bgfx::destroy(handleA);
+		frame(false);
+		const bool retiredRejected = !bgfx::resizeWindowFrameBuffer(handleA, windowA, 200, 160);
+		handleA = bgfx::createFrameBuffer(windowA, 192, 144);
+		secondGeneration = bgfx::getWindowFrameBufferGeneration(handleA, windowA);
+		bgfx::setViewFrameBuffer(0, handleA);
+		bgfx::setViewFrameBuffer(2, handleA);
+		sampleResize = true;
+		frame(true);
+		sampleResize = false;
+		const bool recreated = secondGeneration != firstGeneration && attachA == 1 && sampledA == 3 && sampledB == 3;
+		std::printf("WGL resize rejected=%u first_frame=%d next_frame=%d invalid_rejected=%d stable=%d recreated=%d sampled_a=%d sampled_b=%d\n",
+			rejected, firstFrame, nextFrame, invalidRejected, stable, recreated, sampledA, sampledB);
+		faultIsolated = pending && intermediate && latest && firstFrame && nextFrame && invalidRejected && stable
+			&& queuedBeforeRetire && retiredRejected && recreated;
+	}
+	else if (invalidInput)
 	{
 		const float positions[] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
 		bgfx::VertexLayout layout;
@@ -297,5 +388,5 @@ int main(int argc, char** argv)
 		return 5;
 	}
 #endif
-	return injectedBinds == (invalidInput ? 0 : 1) && faultIsolated && recovered ? 0 : 10;
+	return injectedBinds == (resize || invalidInput ? 0 : 1) && faultIsolated && recovered ? 0 : 10;
 }

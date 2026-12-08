@@ -6634,6 +6634,10 @@ namespace bgfx
 			supported |= (RendererType::OpenGL == g_caps.rendererType || RendererType::OpenGLES == g_caps.rendererType)
 				&& NativeWindowHandleType::Default == g_platformData.type
 				&& 0 != _width && 0 != _height;
+#elif BX_PLATFORM_WINDOWS && BGFX_CONFIG_RENDERER_OPENGL
+			supported |= RendererType::OpenGL == g_caps.rendererType
+				&& NativeWindowHandleType::Default == g_platformData.type
+				&& 0 != _width && 0 != _height;
 #endif
 			if (0 == generation || !supported || !admitResources(16))
 			{
@@ -7360,12 +7364,14 @@ namespace bgfx
 		uint32_t m_renderWindowFrameBufferGeneration[BGFX_CONFIG_MAX_FRAME_BUFFERS] = {};
 	};
 
-#if BX_PLATFORM_LINUX
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
 	namespace gl
 	{
-		void getEglWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height);
+		void getWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height);
 	}
+#endif
 
+#if BX_PLATFORM_LINUX
 	bool eglHasPendingResources();
 	bool eglIsResourcePending(Handle _handle);
 	uint32_t eglPendingResourceFault();

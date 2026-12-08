@@ -33,7 +33,7 @@ if ($QtRoot) {
     $link = $link + " /LIBPATH:`"$QtRoot/lib`" Qt5Core.lib Qt5Gui.lib Qt5Widgets.lib"
 }
 $script = Join-Path $Output 'compile.cmd'
-$buildSteps = $lines | Where-Object { $_ -notmatch '^cl.*/link' -and $_ }
+$buildSteps = $lines | Where-Object { $_ -and $_ -notmatch '^cl.*/link|^exit /b ' }
 if ($ReuseObjects) {
     $buildSteps = $buildSteps | Where-Object { $_ -notmatch '^cl' }
 }

@@ -1855,9 +1855,9 @@ namespace bgfx
 	void Frame::sort()
 	{
 		BGFX_PROFILER_SCOPE("bgfx/Sort", kColorSubmit);
-#if BX_PLATFORM_LINUX
-		const bool eglWindowExtents = RendererType::OpenGL == g_caps.rendererType
-			|| RendererType::OpenGLES == g_caps.rendererType;
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+		const bool glWindowExtents = RendererType::OpenGL == g_caps.rendererType
+			|| (BX_ENABLED(BX_PLATFORM_LINUX) && RendererType::OpenGLES == g_caps.rendererType);
 #endif
 
 		for (uint32_t ii = 0; ii < BGFX_CONFIG_MAX_VIEWS; ++ii)
@@ -1883,10 +1883,10 @@ namespace bgfx
 				{
 					rect.m_width  = fbr.m_width;
 					rect.m_height = fbr.m_height;
-#if BX_PLATFORM_LINUX
-					if (eglWindowExtents && fbr.m_window)
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+					if (glWindowExtents && fbr.m_window)
 					{
-						gl::getEglWindowFrameBufferExtent(view.m_fbh, rect.m_width, rect.m_height);
+						gl::getWindowFrameBufferExtent(view.m_fbh, rect.m_width, rect.m_height);
 					}
 #endif
 				}

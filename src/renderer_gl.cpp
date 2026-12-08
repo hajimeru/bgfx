@@ -4819,19 +4819,23 @@ namespace bgfx { namespace gl
 		}
 #endif
 
-#if BGFX_USE_EGL && BX_PLATFORM_LINUX
+#if BGFX_USE_WGL || (BGFX_USE_EGL && BX_PLATFORM_LINUX)
 		void resizeWindowFrameBuffer(FrameBufferHandle _handle, uint16_t _width, uint16_t _height) override
 		{
 			FrameBufferGL& framebuffer = m_frameBuffers[_handle.idx];
+#if BGFX_USE_WGL
+			if (NULL != framebuffer.m_swapChain && 0 != framebuffer.m_wglWindowGeneration)
+#else
 			if (NULL != framebuffer.m_swapChain && 0 == framebuffer.m_eglResourceFault
 			&&  NativeWindowHandleType::Default == g_platformData.type && !m_glctx.m_contextLost)
+#endif
 			{
 				framebuffer.m_width = _width;
 				framebuffer.m_height = _height;
 			}
 		}
 
-		void getEglWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height) const
+		void getWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height) const
 		{
 			const FrameBufferGL& framebuffer = m_frameBuffers[_handle.idx];
 			if (NULL != framebuffer.m_swapChain)
@@ -4840,7 +4844,9 @@ namespace bgfx { namespace gl
 				_height = framebuffer.m_height;
 			}
 		}
+#endif
 
+#if BGFX_USE_EGL && BX_PLATFORM_LINUX
 		void createEglWindowFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint32_t _width, uint32_t _height, uint32_t _generation, uint32_t _deferredFault)
 		{
 			FrameBufferGL& fb = m_frameBuffers[_handle.idx];
@@ -12798,6 +12804,23 @@ namespace bgfx { namespace gl
 } }
 #endif
 
+#if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
+namespace bgfx { namespace gl
+{
+	void getWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height)
+	{
+#if BGFX_USE_WGL || (BX_PLATFORM_LINUX && BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL))
+		if (NULL != s_renderGL)
+		{
+			s_renderGL->getWindowFrameBufferExtent(_handle, _width, _height);
+		}
+#else
+		BX_UNUSED(_handle, _width, _height);
+#endif
+	}
+} }
+#endif
+
 #if BX_PLATFORM_LINUX
 namespace bgfx { namespace gl
 {
@@ -12824,18 +12847,6 @@ namespace bgfx { namespace gl
 	{
 #if BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
 		s_renderGL->abandonResourceContext();
-#endif
-	}
-
-	void getEglWindowFrameBufferExtent(FrameBufferHandle _handle, uint16_t& _width, uint16_t& _height)
-	{
-#if BGFX_USE_EGL && (BGFX_CONFIG_RENDERER_OPENGLES || BGFX_CONFIG_RENDERER_OPENGL)
-		if (NULL != s_renderGL)
-		{
-			s_renderGL->getEglWindowFrameBufferExtent(_handle, _width, _height);
-		}
-#else
-		BX_UNUSED(_handle, _width, _height);
 #endif
 	}
 
