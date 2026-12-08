@@ -62,6 +62,10 @@ of an unchanged native window. Requests are validated against the window generat
 Linux X11/EGL supports in-place extent updates for an unchanged, attached window
 through `BGFX_HAS_X11_EGL_WINDOW_FRAMEBUFFER_RESIZE`. The renderer applies the
 requested pixel extent before submitting views and processing captures.
+Windows WGL supports in-place updates of an unchanged HWND through
+`BGFX_HAS_WGL_WINDOW_FRAMEBUFFER_RESIZE`. Pass the positive client extent in
+physical pixels. The renderer applies it to viewport clipping and screenshot
+dimensions while keeping the window framebuffer generation.
 For Linux EGL, `BGFX_HAS_EGL_WINDOW_CREATION_STATUS` enables generation-tagged
 window creation results. Windows WGL exposes corresponding creation results through
 `BGFX_HAS_WGL_WINDOW_CREATION_STATUS`. Ordinary EGL failures binding the main context defer resource
