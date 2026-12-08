@@ -65,7 +65,10 @@ requested pixel extent before submitting views and processing captures.
 Windows WGL supports in-place updates of an unchanged HWND through
 `BGFX_HAS_WGL_WINDOW_FRAMEBUFFER_RESIZE`. Pass the positive client extent in
 physical pixels. The renderer applies it to viewport clipping and screenshot
-dimensions while keeping the window framebuffer generation.
+dimensions while keeping the window framebuffer generation. A window using its
+client pixel extent skips a swap when the HWND has already changed size.
+Windows created with an intentionally different size opt in by requesting a
+resize. The comparison allows one pixel for device-pixel rounding.
 For Linux EGL, `BGFX_HAS_EGL_WINDOW_CREATION_STATUS` enables generation-tagged
 window creation results. Windows WGL exposes corresponding creation results through
 `BGFX_HAS_WGL_WINDOW_CREATION_STATUS`. Ordinary EGL failures binding the main context defer resource
